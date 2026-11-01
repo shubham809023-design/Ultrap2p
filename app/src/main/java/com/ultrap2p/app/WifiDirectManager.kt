@@ -380,36 +380,7 @@ class WifiDirectManager(
             }
         }
 
-    @SuppressLint("MissingPermission")
-    private suspend fun requestPeersOrNull(): List<WifiP2pDevice>? =
-        suspendCancellableCoroutine { continuation ->
-            if (!hasRequiredPermissions()) {
-                continuation.resumeWithException(SecurityException("Wi-Fi Direct permission नहीं मिली।"))
-                return@suspendCancellableCoroutine
-            }
-            manager.requestPeers(channel) { peers ->
-                if (continuation.isActive) continuation.resume(peers.deviceList.toList())
-            }
-        }
 
-    @SuppressLint("MissingPermission")
-    suspend fun requestGroupInfo(): android.net.wifi.p2p.WifiP2pGroup =
-        suspendCancellableCoroutine { continuation ->
-            if (!hasRequiredPermissions()) { continuation.resumeWithException(SecurityException("Wi-Fi Direct permission नहीं मिली।")); return@suspendCancellableCoroutine }
-            manager.requestGroupInfo(channel) { group ->
-                if (group != null) continuation.resume(group)
-                else continuation.resumeWithException(IllegalStateException("Wi-Fi Direct group नहीं बना। Receiver पर दोबारा कोशिश करें।"))
-            }
-        }
-
-    @SuppressLint("MissingPermission")
-    suspend fun requestConnectionInfo(): WifiP2pInfo = suspendCancellableCoroutine { continuation ->
-        if (!hasRequiredPermissions()) { continuation.resumeWithException(SecurityException("Wi-Fi Direct permission नहीं मिली।")); return@suspendCancellableCoroutine }
-        manager.requestConnectionInfo(channel) { info ->
-            if (info.groupFormed && info.groupOwnerAddress != null) continuation.resume(info)
-            else continuation.resumeWithException(IllegalStateException("Wi-Fi Direct group से कनेक्शन नहीं बना। दोनों फ़ोन में Wi-Fi चालू करें और फिर कोशिश करें।"))
-        }
-    }
 
     private suspend fun retryAction(label: String, action: (WifiP2pManager.ActionListener) -> Unit) {
         if (!hasRequiredPermissions()) throw SecurityException("Wi-Fi Direct permission नहीं मिली。")
