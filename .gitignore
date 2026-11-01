@@ -1,0 +1,51 @@
+# Local machine configuration
+local.properties
+
+# Build outputs and caches
+.gradle/
+.kotlin/
+build/
+app/build/
+**/build/
+
+# Large binary or crash/core dumps
+core
+core.*
+*.core
+
+# APK / app bundles
+*.apk
+*.aab
+
+# Signing keys and certificates
+*.jks
+*.keystore
+*.pem
+*.key
+
+# Environment variables and secrets
+.env
+.env.*
+secrets.properties
+
+# IDE and OS files
+.idea/
+.DS_Store
+Thumbs.db
+
+# Temporary backups and patch scripts
+*.bak
+*.backup
+*.before-*
+*.pre-*
+*.syntax-error.*
+*.timeout-backup
+.a1_scanner_stage*
+*_patch.py
+
+# Historical source snapshots
+*.known-good-*
+*.txt
+
+# Local patch scripts
+*_fix.py

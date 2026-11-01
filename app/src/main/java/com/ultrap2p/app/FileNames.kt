@@ -1,0 +1,34 @@
+package com.ultrap2p.app
+
+private const val FALLBACK_NAME = "received_file"
+private const val MAX_NAME_CHARS = 200
+private const val MAX_EXTENSION_CHARS = 20
+
+/**
+ * Sanitizes a sender-provided display name before it reaches SAF [createDocument].
+ *
+ * The ContentProvider treats this as a display name (not a path), but stripping
+ * separators, control characters and dot-only names still prevents surprising or
+ * unsafe values and keeps names usable across storage providers.
+ */
+internal fun sanitizeFileName(raw: String): String {
+    val base = raw.substringAfterLast('/').substringAfterLast('\\')
+    val cleaned = buildString(base.length) {
+        for (ch in base) {
+            if (ch.code < 0x20 || ch.code == 0x7f) continue
+            append(ch)
+        }
+    }.trim().trim('.', ' ')
+
+    if (cleaned.isBlank() || cleaned == "." || cleaned == "..") return FALLBACK_NAME
+    if (cleaned.length <= MAX_NAME_CHARS) return cleaned
+
+    val dot = cleaned.lastIndexOf('.')
+    val extension = if (dot in 1 until cleaned.length - 1 && cleaned.length - dot <= MAX_EXTENSION_CHARS) {
+        cleaned.substring(dot)
+    } else {
+        ""
+    }
+    val head = cleaned.substring(0, MAX_NAME_CHARS - extension.length).trimEnd('.', ' ')
+    return (head + extension).ifBlank { FALLBACK_NAME }
+}
