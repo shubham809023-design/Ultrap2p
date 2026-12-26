@@ -32,3 +32,17 @@ internal fun sanitizeFileName(raw: String): String {
     val head = cleaned.substring(0, MAX_NAME_CHARS - extension.length).trimEnd('.', ' ')
     return (head + extension).ifBlank { FALLBACK_NAME }
 }
+
+/**
+ * Returns [name], or "name (n).ext" for the first free n in [existing].
+ * Pure so the collision rule can be unit-tested without SAF.
+ */
+internal fun uniqueDisplayName(name: String, existing: Set<String>): String {
+    if (name !in existing) return name
+    val dot = name.lastIndexOf('.')
+    val base = if (dot > 0) name.substring(0, dot) else name
+    val ext = if (dot > 0) name.substring(dot) else ""
+    var n = 1
+    while ("$base ($n)$ext" in existing) n++
+    return "$base ($n)$ext"
+}

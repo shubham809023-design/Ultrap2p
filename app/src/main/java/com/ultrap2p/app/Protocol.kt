@@ -29,11 +29,14 @@ internal object Protocol {
     const val FILE_END = 6
     const val FILE_RESULT = 7
 
-    const val MAX_FRAME = 65538
-    const val CHUNK_SIZE = 65536
+    // Performance-tuned file transfer frame size.
+    // 256 KiB reduces per-frame overhead while keeping memory use reasonable.
+    const val CHUNK_SIZE = 256 * 1024
+    const val MAX_FRAME = CHUNK_SIZE + 2
     const val MAX_NAME_BYTES = 1024
     const val DIGEST_BYTES = 32
     const val PART_EXTENSION = ".ultrap2p_part"
+    const val MAX_RESULT_BYTES = 900
 
     private const val HEADER_SIZE = 6
     private val EMPTY = ByteArray(0)
@@ -73,16 +76,31 @@ internal object Protocol {
         return ByteArray(header.size).also { input.readFully(it) }
     }
 
-    data class FileMeta(val name: String, val size: Long)
+    data class FileMeta(
+        val name: String,
+        val size: Long,
+        val fileIndex: Int = 1,
+        val fileCount: Int = 1
+    )
 
-    fun encodeFileMeta(name: String, size: Long): ByteArray {
+    fun encodeFileMeta(
+        name: String,
+        size: Long,
+        fileIndex: Int = 1,
+        fileCount: Int = 1
+    ): ByteArray {
         val nameBytes = name.toByteArray(Charsets.UTF_8)
         require(nameBytes.size in 1..MAX_NAME_BYTES) { "फ़ाइल का नाम बहुत लंबा है।" }
+        require(fileIndex >= 1) { "fileIndex >= 1 होना चाहिए" }
+        require(fileCount >= 1) { "fileCount >= 1 होना चाहिए" }
+        require(fileIndex <= fileCount) { "fileIndex fileCount से बड़ा नहीं हो सकता" }
         return ByteArrayOutputStream().use { bytes ->
             DataOutputStream(bytes).use { data ->
                 data.writeInt(nameBytes.size)
                 data.write(nameBytes)
                 data.writeLong(size)
+                data.writeInt(fileIndex)
+                data.writeInt(fileCount)
             }
             bytes.toByteArray()
         }
@@ -98,13 +116,35 @@ internal object Protocol {
         val nameBytes = ByteArray(nameLength).also { data.readFully(it) }
         val size = data.readLong()
         if (size < -1L) throw IllegalStateException("Invalid file size")
-        return FileMeta(nameBytes.toString(Charsets.UTF_8), size)
+        var fileIndex = 1
+        var fileCount = 1
+        if (data.available() >= 8) {
+            fileIndex = data.readInt()
+            fileCount = data.readInt()
+            if (fileIndex < 1 || fileCount < 1 || fileIndex > fileCount) {
+                throw IllegalStateException("Invalid file index/count")
+            }
+        }
+        return FileMeta(nameBytes.toString(Charsets.UTF_8), size, fileIndex, fileCount)
     }
 
     /** Result payload: first byte 0 = success, 1 = failure (remaining bytes = UTF-8 message). */
     fun encodeResult(success: Boolean, message: String? = null): ByteArray =
         if (success) byteArrayOf(0)
-        else byteArrayOf(1) + (message ?: "").toByteArray(Charsets.UTF_8).take(900).toByteArray()
+        else byteArrayOf(1) + truncateUtf8(message ?: "", MAX_RESULT_BYTES)
+
+    /**
+     * Truncates at a UTF-8 character boundary. Cutting the raw byte array at an
+     * arbitrary index can split a multi-byte character, and the receiver then
+     * renders a replacement glyph / mojibake error message.
+     */
+    private fun truncateUtf8(text: String, maxBytes: Int): ByteArray {
+        val bytes = text.toByteArray(Charsets.UTF_8)
+        if (bytes.size <= maxBytes) return bytes
+        var end = maxBytes
+        while (end > 0 && (bytes[end].toInt() and 0xC0) == 0x80) end--
+        return bytes.copyOf(end)
+    }
 
     fun decodeResult(payload: ByteArray): String {
         if (payload.isEmpty()) throw IllegalStateException("Receiver verification response नहीं मिला।")

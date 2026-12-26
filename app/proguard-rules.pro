@@ -13,3 +13,6 @@
 # Preserve Protocol and Transfer data models
 -keepclassmembers class com.ultrap2p.app.Protocol** { *; }
 -keepclassmembers class com.ultrap2p.app.TcpTransport** { *; }
+
+# Fast deterministic shrinking on mobile devices (skips iterative inlining loops while keeping full tree-shaking & resource shrinking)
+-dontoptimize

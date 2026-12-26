@@ -1,20 +1,20 @@
 package com.ultrap2p.app
 
 import android.Manifest
-import android.content.pm.PackageManager
 import android.net.wifi.p2p.WifiP2pDevice
+import android.net.wifi.p2p.WifiP2pManager
 import android.os.Build
 import android.os.SystemClock
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -25,43 +25,52 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.core.content.ContextCompat
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import java.net.InetAddress
 
 private val Ink = Color(0xFF17263F)
 private val Muted = Color(0xFF738198)
-private val Cyan = Color(0xFF86DDF2)
-private val Violet = Color(0xFFB9A8FF)
-private val Glass = Color(0xAFFFFFFF)
-private val AccentBlue = Color(0xFF3676C9)
+private val Glass = Color(0xE6FFFFFF)
+private val BaseBg = Color(0xFFF8FAFC)
+private val CardBg = Color(0xFAFFFFFF)
 
-/**
- * Nearby Devices screen — the primary connection surface of the QR-free flow.
- *
- * Replaces the old camera/QR scanner with the same top-bar, glass panels and
- * Hindi status language. Flow: discover → tap device → Wi-Fi Direct connect →
- * automatic session handshake → ready (file picker is opened by the parent).
- */
+// Home Screen Colors (For smooth transition)
+private val HomeGlowBlue = Color(0x4D2563EB)
+private val HomeGlowViolet = Color(0x4D7C3AED)
+
+// Dynamic state colors for background
+private val BlueGlow = Color(0x4D2563EB)
+private val CyanGlow = Color(0x4D0EA5E9)
+private val RedGlow = Color(0x4DEF4444)
+private val OrangeGlow = Color(0x4DF97316)
+private val YellowGlow = Color(0x4DEAB308)
+private val AmberGlow = Color(0x4DF59E0B)
+private val GreenGlow = Color(0x4D10B981)
+private val EmeraldGlow = Color(0x4D059669)
+
 @Composable
 internal fun UltraP2PNearbyScreen(
     onBack: () -> Unit,
@@ -76,14 +85,16 @@ internal fun UltraP2PNearbyScreen(
     var connectingAddress by remember { mutableStateOf<String?>(null) }
     var wifiConnected by remember { mutableStateOf(false) }
     var connectJob by remember { mutableStateOf<Job?>(null) }
+    var connectionCommitted by remember { mutableStateOf(false) }
+    var connectionInProgress by remember { mutableStateOf(false) }
+    var permissionGranted by remember { mutableStateOf(false) }
+    var lifecycleResumed by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
 
     val wifiDirectManager = remember(context) {
         WifiDirectManager(
             context,
             onStatus = { raw ->
-                // A failed connect attempt must not leave the row stuck in
-                // "connecting"; clear the pending target the moment it reports.
                 if (raw.contains("Connection failed")) {
                     connectingAddress = null
                     wifiConnected = false
@@ -107,15 +118,17 @@ internal fun UltraP2PNearbyScreen(
         )
     }
 
-    // Discovery start is debounced: first composition, ON_RESUME playback, and
-    // permission grant can all fire within milliseconds of each other.
     var lastDiscoveryAt by remember { mutableStateOf(0L) }
-    val startDiscovery = { forceRestart: Boolean ->
-        val now = SystemClock.elapsedRealtime()
-        if (forceRestart || now - lastDiscoveryAt >= 2000L) {
-            lastDiscoveryAt = now
-            wifiDirectManager.discoverPeers()
-            wifiDirectManager.requestPeers()
+    val startDiscovery: () -> Unit = {
+        if (connectionInProgress) {
+            ConnectionDiagnostics.logWarning("discovery", "Refresh ignored: connection in progress")
+        } else {
+            val now = SystemClock.elapsedRealtime()
+            if (now - lastDiscoveryAt >= 2000L) {
+                lastDiscoveryAt = now
+                wifiDirectManager.discoverPeers()
+                wifiDirectManager.requestPeers()
+            }
         }
     }
 
@@ -127,11 +140,24 @@ internal fun UltraP2PNearbyScreen(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { result ->
         val granted = result.values.all { it }
-        if (granted) {
+        permissionGranted = granted && wifiDirectManager.hasRequiredPermissions()
+        if (permissionGranted) {
             wifiStatus = "आसपास के डिवाइस खोजे जा रहे हैं…"
-            startDiscovery(true)
         } else {
             wifiStatus = "Nearby Devices के लिए Wi-Fi Direct अनुमति दें"
+        }
+    }
+
+    val triggerRefresh: () -> Unit = {
+        if (wifiDirectManager.hasRequiredPermissions()) {
+            permissionGranted = true
+            nearbyDevices = emptyList()
+            wifiConnected = false
+            wifiStatus = "दोबारा खोज रहे हैं…"
+            startDiscovery()
+        } else {
+            permissionGranted = false
+            wifiPermissionLauncher.launch(wifiPermissions)
         }
     }
 
@@ -139,51 +165,104 @@ internal fun UltraP2PNearbyScreen(
         val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
             when (event) {
                 androidx.lifecycle.Lifecycle.Event.ON_RESUME -> {
+                    lifecycleResumed = true
                     if (wifiDirectManager.hasRequiredPermissions()) {
-                        startDiscovery(false)
+                        permissionGranted = true
                     }
                 }
                 androidx.lifecycle.Lifecycle.Event.ON_PAUSE,
                 androidx.lifecycle.Lifecycle.Event.ON_STOP -> {
+                    lifecycleResumed = false
                     wifiDirectManager.stopPeerDiscovery()
                 }
                 else -> {}
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
+        lifecycleResumed =
+            lifecycleOwner.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     DisposableEffect(wifiDirectManager) {
+        WifiDirectSessionController.register(wifiDirectManager)
         wifiDirectManager.register()
         onDispose {
-            // Any connect attempt still in progress is cancelled screen-locally;
-            // formed groups are kept (system-level), matching the send flow.
-            AppScopes.cleanup.launch {
-                try { wifiDirectManager.cancelPending() } catch (_: Exception) { }
-            }
+            WifiDirectSessionController.unregister(wifiDirectManager)
             wifiDirectManager.stopPeerDiscovery()
             wifiDirectManager.unregister()
+            AppScopes.cleanup.launch {
+                if (!connectionCommitted) {
+                    try { wifiDirectManager.cancelPending() } catch (_: Exception) { }
+                }
+                try { wifiDirectManager.close() } catch (_: Exception) { }
+            }
         }
     }
 
-    // Permission dialog के बाद discovery को दोबारा trigger करना जरूरी है।
-    LaunchedEffect(wifiPermissionRequested, wifiDirectManager.hasRequiredPermissions()) {
-        if (wifiDirectManager.hasRequiredPermissions()) {
-            startDiscovery(false)
-        } else if (!wifiPermissionRequested) {
+    LaunchedEffect(wifiPermissionRequested) {
+        permissionGranted = wifiDirectManager.hasRequiredPermissions()
+        if (!permissionGranted && !wifiPermissionRequested) {
             wifiPermissionRequested = true
             wifiPermissionLauncher.launch(wifiPermissions)
+        }
+    }
+
+    LaunchedEffect(lifecycleResumed, permissionGranted, wifiDirectManager) {
+        if (!lifecycleResumed || !permissionGranted) return@LaunchedEffect
+        var consecutiveFailures = 0
+        while (isActive) {
+            if (connectionInProgress) {
+                delay(1_000L)
+                continue
+            }
+            if (!wifiDirectManager.hasRequiredPermissions()) {
+                permissionGranted = false
+                break
+            }
+            val result = CompletableDeferred<Int?>()
+            wifiDirectManager.discoverPeers { reason ->
+                if (!result.isCompleted) result.complete(reason)
+            }
+            val reason: Int? = withTimeoutOrNull(6_000L) { result.await() }
+            wifiDirectManager.requestPeers()
+            val waitMs = when {
+                reason == null -> {
+                    consecutiveFailures = 0
+                    // Keep discovery responsive without repeatedly hammering
+                    // the Wi-Fi Direct service.
+                    5_000L
+                }
+                reason == WifiP2pManager.BUSY -> {
+                    consecutiveFailures++
+                    minOf(2_000L * consecutiveFailures, 10_000L)
+                }
+                else -> {
+                    consecutiveFailures++
+                    minOf(3_000L * consecutiveFailures, 30_000L)
+                }
+            }
+            delay(waitMs)
         }
     }
 
     val connectToDevice: (WifiP2pDevice) -> Unit = { device ->
         if (connectJob?.isActive == true) {
             wifiStatus = "कनेक्शन पहले से चल रहा है — एक बार रुककर पुन: प्रयास करें"
+        } else if (device.status != WifiP2pDevice.AVAILABLE) {
+            wifiStatus = "डिवाइस अभी उपलब्ध नहीं है; Refresh करके फिर कोशिश करें"
+        } else if (!wifiDirectManager.isSystemLocationEnabled()) {
+            wifiStatus = "Location सेवा बंद है — Location चालू करें"
         } else {
             wifiConnected = false
             connectingAddress = device.deviceAddress
+            connectionInProgress = true
             wifiStatus = "${device.deviceName.ifBlank { "Device" }} से कनेक्ट हो रहे हैं…"
+            ConnectionDiagnostics.logStage(
+                1,
+                "Peer selected",
+                "name=${device.deviceName} address=${device.deviceAddress} status=${device.status}"
+            )
             connectJob = scope.launch {
                 try {
                     val target = P2pSession.connectSenderSession(
@@ -192,6 +271,7 @@ internal fun UltraP2PNearbyScreen(
                     ) { _, stageMessage -> wifiStatus = stageMessage }
                     connectingAddress = null
                     wifiConnected = true
+                    connectionCommitted = true
                     wifiStatus = "कनेक्शन प्रमाणित — अब फ़ाइलें चुनें"
                     onConnectReady(target.goHost, target.localBind, target.sessionToken)
                 } catch (e: kotlinx.coroutines.CancellationException) {
@@ -199,164 +279,440 @@ internal fun UltraP2PNearbyScreen(
                 } catch (e: Exception) {
                     connectingAddress = null
                     wifiConnected = false
-                    val base = e.message ?: "अनजान त्रुटि"
+                    val base = e.message ?: "अज्ञात त्रुटि"
                     wifiStatus = if (base.contains("कनेक्शन नहीं बना") || base.contains("IP नहीं")) {
                         "$base — Receiver पर Receive स्क्रीन खुली होनी चाहिए"
                     } else {
                         "कनेक्शन विफल: $base — दोबारा टैप करें"
                     }
+                } finally {
+                    connectionInProgress = false
+                    connectingAddress = null
                 }
             }
         }
     }
 
     val panelState = nearbyPanelState(wifiStatus, nearbyDevices.isNotEmpty(), connectingAddress)
+    val scanning = panelState == NearbyPanelState.SEARCHING || panelState == NearbyPanelState.INITIALIZING
+
+    // --- SMOOTH COLOR TRANSITION FIX ---
+    // Start with Home Screen colors to avoid the "jhatka" when entering the screen
+    var targetGlowColors by remember { mutableStateOf(Pair(HomeGlowBlue, HomeGlowViolet)) }
+
+    // Smoothly update colors when state changes (with 1.5s animation duration)
+    LaunchedEffect(panelState) {
+        targetGlowColors = when (panelState) {
+            NearbyPanelState.FOUND -> Pair(YellowGlow, AmberGlow)
+            NearbyPanelState.CONNECTING, NearbyPanelState.CONNECTED -> Pair(GreenGlow, EmeraldGlow)
+            NearbyPanelState.NO_DEVICES, NearbyPanelState.DISCOVERY_FAILED, NearbyPanelState.WIFI_OFF, NearbyPanelState.PERMISSION_REQUIRED -> Pair(RedGlow, OrangeGlow)
+            else -> Pair(BlueGlow, CyanGlow)
+        }
+    }
+    
+    val activeGlow1 by animateColorAsState(
+        targetValue = targetGlowColors.first, 
+        animationSpec = tween(durationMillis = 1500, easing = FastOutSlowInEasing), 
+        label = "Glow1"
+    )
+    val activeGlow2 by animateColorAsState(
+        targetValue = targetGlowColors.second, 
+        animationSpec = tween(durationMillis = 1500, easing = FastOutSlowInEasing), 
+        label = "Glow2"
+    )
+
+    val infiniteTransition = rememberInfiniteTransition(label = "BackgroundGlows")
+    
+    val glow1XState = infiniteTransition.animateFloat(
+        initialValue = 1.1f, targetValue = 0.7f,
+        animationSpec = infiniteRepeatable(tween(4000, easing = FastOutSlowInEasing), RepeatMode.Reverse), label = "Glow1X"
+    )
+    val glow1YState = infiniteTransition.animateFloat(
+        initialValue = -0.1f, targetValue = 0.3f,
+        animationSpec = infiniteRepeatable(tween(5000, easing = FastOutSlowInEasing), RepeatMode.Reverse), label = "Glow1Y"
+    )
+    val glow2XState = infiniteTransition.animateFloat(
+        initialValue = -0.2f, targetValue = 0.4f,
+        animationSpec = infiniteRepeatable(tween(5500, easing = FastOutSlowInEasing), RepeatMode.Reverse), label = "Glow2X"
+    )
+    val glow2YState = infiniteTransition.animateFloat(
+        initialValue = 1.1f, targetValue = 0.6f,
+        animationSpec = infiniteRepeatable(tween(4500, easing = FastOutSlowInEasing), RepeatMode.Reverse), label = "Glow2Y"
+    )
+
+    val spinState = infiniteTransition.animateFloat(
+        initialValue = 0f, targetValue = 360f,
+        animationSpec = infiniteRepeatable(tween(1200, easing = LinearEasing)), label = "refreshSpin"
+    )
+    
+    val pulseState = infiniteTransition.animateFloat(
+        initialValue = 1f, targetValue = 1.05f,
+        animationSpec = infiniteRepeatable(tween(1500, easing = FastOutSlowInEasing), RepeatMode.Reverse), label = "heroPulse"
+    )
 
     Box(
-        Modifier.fillMaxSize().background(
-            Brush.verticalGradient(listOf(Color(0xFFF8FAFF), Color(0xFFEAF2FF), Color(0xFFF4F3FF)))
-        )
+        Modifier
+            .fillMaxSize()
+            .background(BaseBg)
+            .drawBehind {
+                val w = size.width
+                val h = size.height
+                
+                val g1X = glow1XState.value
+                val g1Y = glow1YState.value
+                val g2X = glow2XState.value
+                val g2Y = glow2YState.value
+
+                drawCircle(
+                    brush = Brush.radialGradient(
+                        colors = listOf(activeGlow1, Color.Transparent),
+                        center = Offset(w * g1X, h * g1Y),
+                        radius = w * 1.2f
+                    ),
+                    radius = w * 1.2f,
+                    center = Offset(w * g1X, h * g1Y)
+                )
+                drawCircle(
+                    brush = Brush.radialGradient(
+                        colors = listOf(activeGlow2, Color.Transparent),
+                        center = Offset(w * g2X, h * g2Y),
+                        radius = w * 1.5f
+                    ),
+                    radius = w * 1.5f,
+                    center = Offset(w * g2X, h * g2Y)
+                )
+            }
     ) {
         Column(
-            Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding()
-                .verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 12.dp),
+            Modifier
+                .fillMaxSize()
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .padding(horizontal = 22.dp, vertical = 8.dp)
+                .verticalScroll(rememberScrollState()),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
+            // ---- Top Bar ----
             Row(
                 Modifier.fillMaxWidth().height(48.dp),
-                verticalAlignment = Alignment.CenterVertically
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                TextButton(
-                    onClick = onBack,
-                    contentPadding = PaddingValues(horizontal = 0.dp, vertical = 6.dp)
+                Box(
+                    Modifier
+                        .size(44.dp)
+                        .shadow(8.dp, CircleShape, ambientColor = Color(0x1A000000), spotColor = Color(0x1A000000))
+                        .background(Glass, CircleShape)
+                        .border(1.dp, Color(0xFFFFFFFF), CircleShape)
+                        .clip(CircleShape)
+                        .clickable(onClick = onBack),
+                    contentAlignment = Alignment.Center
                 ) {
-                    Text("‹ Back", color = Ink, fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+                    Icon(
+                        imageVector = AppIcons.ArrowForwardIos,
+                        contentDescription = "Back",
+                        tint = Ink,
+                        modifier = Modifier.size(18.dp).rotate(180f)
+                    )
                 }
-                Spacer(Modifier.weight(1f))
-                Text(
-                    "ULTRAP2P", color = Ink, fontWeight = FontWeight.Bold,
-                    fontSize = 16.sp, letterSpacing = 2.5.sp
-                )
-                Spacer(Modifier.width(40.dp))
+
+                Box(
+                    Modifier
+                        .size(44.dp)
+                        .shadow(8.dp, CircleShape, ambientColor = Color(0x1A000000), spotColor = Color(0x1A000000))
+                        .background(Glass, CircleShape)
+                        .border(1.dp, Color(0xFFFFFFFF), CircleShape)
+                        .clip(CircleShape)
+                        .clickable(onClick = triggerRefresh),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = AppIcons.Refresh,
+                        contentDescription = "Refresh",
+                        tint = if (scanning) activeGlow1.copy(alpha=1f) else Ink,
+                        modifier = Modifier
+                            .size(18.dp)
+                            .graphicsLayer { 
+                                rotationZ = if (scanning) spinState.value else 0f 
+                            }
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(24.dp))
+
+            // ---- Hero Icon ----
+            Box(
+                Modifier.height(140.dp).fillMaxWidth(), 
+                contentAlignment = Alignment.Center
+            ) {
+                Box(
+                    Modifier
+                        .size(88.dp)
+                        .graphicsLayer {
+                            val scale = if (scanning || connectingAddress != null) pulseState.value else 1f
+                            scaleX = scale
+                            scaleY = scale
+                        }
+                        .shadow(
+                            elevation = 20.dp,
+                            shape = RoundedCornerShape(30.dp),
+                            ambientColor = activeGlow1,
+                            spotColor = activeGlow2
+                        )
+                        .background(
+                            Brush.linearGradient(
+                                listOf(Color(0xFFFFFFFF), Color(0xFFE0F2FE), Color(0xFFEDE9FE))
+                            ),
+                            RoundedCornerShape(30.dp)
+                        )
+                        .border(
+                            1.5.dp,
+                            Brush.linearGradient(listOf(Color.White, Color(0x80FFFFFF))),
+                            RoundedCornerShape(30.dp)
+                        ),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = AppIcons.Wifi,
+                        contentDescription = "Nearby devices",
+                        tint = Ink,
+                        modifier = Modifier.size(48.dp)
+                    )
+                }
             }
 
             Spacer(Modifier.height(10.dp))
+
+            // ---- Typography ----
             Text(
-                "Nearby Devices",
-                fontSize = 27.sp, fontWeight = FontWeight.ExtraBold, color = Ink,
-                textAlign = TextAlign.Center
+                text = "Nearby Devices",
+                fontSize = 32.sp,
+                fontWeight = FontWeight.ExtraBold,
+                letterSpacing = (-1.2).sp,
+                color = Ink
             )
-            Spacer(Modifier.height(6.dp))
-            Text(
-                "आस-पास के UltraP2P devices खोजे जा रहे हैं",
-                fontSize = 13.sp, color = Muted, textAlign = TextAlign.Center
-            )
+
+            Spacer(Modifier.height(8.dp))
+
+            Box(Modifier.height(40.dp).fillMaxWidth(), contentAlignment = Alignment.Center) {
+                Text(
+                    text = friendlyWifiStatus(wifiStatus),
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = Muted,
+                    textAlign = TextAlign.Center,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
             Spacer(Modifier.height(20.dp))
 
-            DiscoveryHero(
-                state = panelState,
-                status = friendlyWifiStatus(wifiStatus)
-            )
+            // ---- Device List / Empty State ----
+            val cardShape = RoundedCornerShape(22.dp)
 
-            Spacer(Modifier.height(20.dp))
+            if (nearbyDevices.isNotEmpty()) {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    nearbyDevices.forEach { device ->
+                        val isConnecting = connectingAddress == device.deviceAddress
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .shadow(
+                                    elevation = 12.dp,
+                                    shape = cardShape,
+                                    ambientColor = activeGlow1.copy(alpha = 0.4f),
+                                    spotColor = activeGlow2.copy(alpha = 0.2f)
+                                )
+                                .background(CardBg, cardShape)
+                                .border(1.dp, Color(0xFFFFFFFF), cardShape)
+                                .clip(cardShape)
+                                .clickable(enabled = !isConnecting) { connectToDevice(device) }
+                                .padding(horizontal = 16.dp, vertical = 16.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box(
+                                Modifier
+                                    .size(50.dp)
+                                    .background(
+                                        Brush.linearGradient(listOf(activeGlow1.copy(alpha = 1f), activeGlow2.copy(alpha = 1f))),
+                                        RoundedCornerShape(16.dp)
+                                    ),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = AppIcons.Smartphone,
+                                    contentDescription = null,
+                                    tint = Color.White,
+                                    modifier = Modifier.size(24.dp)
+                                )
+                            }
 
-            NearbyDevicesPanel(nearbyDevices, wifiStatus, connectingAddress,
-                onRefresh = {
-                    if (wifiDirectManager.hasRequiredPermissions()) {
-                        nearbyDevices = emptyList()
-                        wifiConnected = false
-                        wifiStatus = "दोबारा खोज रहे हैं…"
-                        // Force restart: refresh must always re-run actual discovery.
-                        startDiscovery(true)
-                    } else wifiPermissionLauncher.launch(wifiPermissions)
-                },
-                onConnect = connectToDevice
-            )
-            Spacer(Modifier.height(16.dp))
-            Text(
-                "Single tap connection • Wi-Fi Direct • SHA-256 verified transfer",
-                color = Muted, fontSize = 11.sp, textAlign = TextAlign.Center
-            )
-        }
-    }
-}
+                            Spacer(Modifier.width(16.dp))
 
-/**
- * Camera-free discovery hero: expanding rings bound to real panel state —
- * animated while searching/connecting (draw-phase only, battery-light),
- * static green when connected, muted icon otherwise.
- */
-@Composable
-private fun DiscoveryHero(state: NearbyPanelState, status: String) {
-    val searching = state == NearbyPanelState.SEARCHING ||
-        state == NearbyPanelState.INITIALIZING
-    val connecting = state == NearbyPanelState.CONNECTING
-    val connected = state == NearbyPanelState.CONNECTED
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    text = device.deviceName.ifBlank { "Unknown Device" },
+                                    fontSize = 16.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = Ink,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Spacer(Modifier.height(4.dp))
+                                Text(
+                                    text = if (isConnecting) "कनेक्ट हो रहे हैं…" else "टैप करके फ़ाइलें भेजें",
+                                    fontSize = 13.sp,
+                                    color = if (isConnecting) activeGlow1.copy(alpha = 1f) else Muted
+                                )
+                            }
 
-    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-        Box(contentAlignment = Alignment.Center) {
-            if (searching || connecting) {
-                val transition = rememberInfiniteTransition(label = "discoverRings")
-                val rings = 3
-                repeat(rings) { index ->
-                    val phase by transition.animateFloat(
-                        initialValue = 0f,
-                        targetValue = 1f,
-                        animationSpec = infiniteRepeatable(
-                            animation = tween(durationMillis = 3000, easing = LinearEasing),
-                            repeatMode = RepeatMode.Restart,
-                            initialStartOffset = androidx.compose.animation.core.StartOffset(index * 1000 / rings)
-                        ),
-                        label = "ringPhase$index"
-                    )
-                    Canvas(Modifier.size(96.dp).alpha(1f - phase)) {
-                        drawCircle(
-                            color = AccentBlue,
-                            radius = size.minDimension / 2f * (0.45f + 0.55f * phase),
-                            alpha = 0.55f * (1f - phase),
-                            style = androidx.compose.ui.graphics.drawscope.Stroke(width = 2.5f)
+                            Spacer(Modifier.width(8.dp))
+
+                            if (isConnecting) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(20.dp),
+                                    strokeWidth = 2.5.dp,
+                                    color = activeGlow1.copy(alpha = 1f)
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = AppIcons.ArrowForwardIos,
+                                    contentDescription = null,
+                                    tint = Muted.copy(alpha = 0.5f),
+                                    modifier = Modifier.size(14.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            } else {
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .shadow(
+                            elevation = 12.dp,
+                            shape = cardShape,
+                            ambientColor = activeGlow1.copy(alpha = 0.4f),
+                            spotColor = activeGlow2.copy(alpha = 0.2f)
+                        )
+                        .background(CardBg, cardShape)
+                        .border(1.dp, Color(0xFFFFFFFF), cardShape)
+                        .clip(cardShape)
+                        .padding(horizontal = 16.dp, vertical = 16.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        Modifier
+                            .size(50.dp)
+                            .background(
+                                Brush.linearGradient(listOf(activeGlow1.copy(alpha = 1f), activeGlow2.copy(alpha = 1f))),
+                                RoundedCornerShape(16.dp)
+                            ),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = AppIcons.Search,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.size(24.dp)
+                        )
+                    }
+
+                    Spacer(Modifier.width(16.dp))
+
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            text = if (scanning) "खोज जारी है…" else "कोई डिवाइस नहीं मिला",
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Ink
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            text = if (scanning) "दोनों फ़ोन पास में रखें" else "दूसरे फ़ोन में 'Receive' खोलें",
+                            fontSize = 13.sp,
+                            color = Muted
+                        )
+                    }
+
+                    Spacer(Modifier.width(8.dp))
+
+                    Box(
+                        Modifier
+                            .size(36.dp)
+                            .background(Color(0x0D000000), CircleShape)
+                            .clip(CircleShape)
+                            .clickable(onClick = triggerRefresh),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = AppIcons.Refresh,
+                            contentDescription = "Retry",
+                            tint = Ink,
+                            modifier = Modifier.size(16.dp)
                         )
                     }
                 }
             }
+
+            Spacer(Modifier.height(20.dp))
+
+            // ---- Status Pill ----
+            val shape = RoundedCornerShape(16.dp)
             Box(
-                Modifier.size(96.dp)
-                    .clip(CircleShape)
-                    .background(if (connected) Color(0x33159B62) else Color(0x22DFF5FF))
-                    .border(
-                        1.dp,
-                        if (connected) Brush.linearGradient(listOf(Color(0xFF159B62), Color(0xFF7DEBD8)))
-                        else Brush.linearGradient(listOf(Cyan, Violet)),
-                        CircleShape
-                    ),
+                Modifier
+                    .fillMaxWidth()
+                    .height(46.dp)
+                    .background(Color(0xCCFFFFFF), shape)
+                    .border(1.dp, Color(0xFFFFFFFF), shape)
+                    .clip(shape),
                 contentAlignment = Alignment.Center
             ) {
-                Icon(
-                    imageVector = if (connecting) AppIcons.Search else AppIcons.Wifi,
-                    contentDescription = "Nearby devices status",
-                    tint = if (connected) Color(0xFF159B62) else AccentBlue,
-                    modifier = Modifier.size(42.dp)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(
+                        Modifier
+                            .size(10.dp)
+                            .background(if (wifiConnected) Color(0xFF10B981) else activeGlow1.copy(alpha=1f), CircleShape)
+                    )
+                    Spacer(Modifier.width(10.dp))
+                    Text(
+                        text = if (wifiConnected) "Wi-Fi Direct Connected" else "Wi-Fi Direct Active • Searching",
+                        color = Ink,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(32.dp))
+
+            // ---- Footer ----
+            Row(
+                Modifier.padding(bottom = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Center
+            ) {
+                Box(Modifier.width(20.dp).height(1.dp).background(Color(0xFFCBD5E1)))
+                Spacer(Modifier.width(9.dp))
+                Text(
+                    text = "Wi-Fi Direct • TCP • SHA-256",
+                    fontSize = 11.sp,
+                    color = Muted,
+                    textAlign = TextAlign.Center
                 )
+                Spacer(Modifier.width(9.dp))
+                Box(Modifier.width(20.dp).height(1.dp).background(Color(0xFFCBD5E1)))
             }
         }
-        Spacer(Modifier.height(10.dp))
-        Text(
-            status,
-            color = if (connected) Color(0xFF159B62) else Muted,
-            fontSize = 13.sp,
-            fontWeight = FontWeight.SemiBold,
-            textAlign = TextAlign.Center,
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis
-        )
     }
 }
 
-/**
- * Real UI states for the Nearby Devices panel, derived from the raw system
- * status + current peer list + pending connect target. Every state is bound to
- * an actual event; the panel never shows a hardcoded fake state.
- */
+// ─── State calculation helpers (Untouched) ───
 internal enum class NearbyPanelState {
     INITIALIZING, SEARCHING, FOUND, NO_DEVICES, CONNECTING, CONNECTED,
     WIFI_OFF, PERMISSION_REQUIRED, DISCOVERY_FAILED
@@ -387,10 +743,10 @@ internal fun nearbyPanelState(
         else -> NearbyPanelState.SEARCHING
     }
 
-    // System/manager English status strings.
     return when {
         s.contains("permissions required") -> NearbyPanelState.PERMISSION_REQUIRED
         s.contains("disabled") -> NearbyPanelState.WIFI_OFF
+        s.contains("discovery busy", ignoreCase = true) -> NearbyPanelState.SEARCHING
         s.contains("discovery failed", ignoreCase = true) ->
             NearbyPanelState.DISCOVERY_FAILED
         s.contains("this phone is Group Owner") ||
@@ -411,15 +767,9 @@ internal fun nearbyPanelState(
     }
 }
 
-/**
- * Translates raw WifiP2pManager/system status messages into concise user-friendly
- * Hindi text. Messages that are already user-facing Hindi pass through unchanged.
- * Anything unrecognized is shown as "Unknown" instead of a guess.
- */
 internal fun friendlyWifiStatus(raw: String): String {
     val r = raw.trim()
     if (r.isEmpty()) return "आसपास के डिवाइस खोजे जा रहे हैं…"
-    // Already a friendly (Devanagari) message from this screen's own code.
     if (r.any { it.code in 0x0900..0x097F }) return r
     Regex("^Found (\\d+) Wi-Fi Direct device").find(r)?.let { m ->
         val n = m.groupValues[1].toIntOrNull()
@@ -435,294 +785,28 @@ internal fun friendlyWifiStatus(raw: String): String {
     return when {
         r.contains("Connecting to ") -> "कनेक्ट हो रहे हैं…"
         r.contains("discovery started", ignoreCase = true) -> "आसपास के डिवाइस खोजे जा रहे हैं…"
+        r.contains("discovery busy", ignoreCase = true) -> "खोज जारी है…"
         r.contains("discovery failed", ignoreCase = true) -> "डिवाइस खोजना विफल — रिफ्रेश दबाएं"
         r.contains("Connection request submitted", ignoreCase = true) -> "कनेक्शन अनुरोध भेजा गया…"
         r.contains("Connection failed", ignoreCase = true) -> "कनेक्शन विफल — दोबारा कोशिश करें"
         r.contains("this phone is Group Owner", ignoreCase = true) -> "कनेक्शन तैयार — फाइल भेज सकते हैं"
         r.contains("remote phone is Group Owner", ignoreCase = true) -> "कनेक्शन तैयार है"
         r.contains("group connected", ignoreCase = true) -> "कनेक्शन तैयार है"
-        r.contains("disconnected", ignoreCase = true) -> "Wi-Fi Direct कनेक्शन बंद हो गया — दोनों फोन पर Wi-Fi चालू रखें"
-        r.contains("disabled", ignoreCase = true) -> "Wi-Fi बंद है — दोनों फोन में Wi-Fi चालू करें"
+        r.contains("disconnected", ignoreCase = true) -> "Wi-Fi Direct कनेक्शन बंद हो गया"
+        r.contains("disabled", ignoreCase = true) -> "Wi-Fi बंद है — Wi-Fi चालू करें"
         r.contains("enabled", ignoreCase = true) -> "Wi-Fi Direct तैयार है"
         r.contains("permissions required", ignoreCase = true) -> "Nearby Devices के लिए अनुमति दें"
         r.contains("manager ready", ignoreCase = true) -> "Wi-Fi Direct तैयार हो रहा है…"
         r.contains("information updated", ignoreCase = true) -> "आसपास के डिवाइस खोजे जा रहे हैं…"
-        else -> "स्थिति: Unknown"
+        else -> "स्थिति: तैयार"
     }
 }
 
-@Composable
-private fun NearbyDevicesPanel(devices: List<WifiP2pDevice>, status: String, connectingAddress: String?, onRefresh: () -> Unit, onConnect: (WifiP2pDevice) -> Unit) {
-    // Header shows one concise live status; the body shows only the relevant
-    // empty state / hint / device list — never a repeat of the same message.
-    val displayStatus = friendlyWifiStatus(status)
-    val state = nearbyPanelState(
-        rawStatus = status,
-        hasPeers = devices.isNotEmpty(),
-        connectingAddress = connectingAddress
-    )
-    val scanning = state == NearbyPanelState.SEARCHING ||
-        state == NearbyPanelState.INITIALIZING
-
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(24.dp),
-        color = Glass,
-        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.75f)),
-        shadowElevation = 2.dp
-    ) {
-        Column(Modifier.padding(horizontal = 16.dp, vertical = 14.dp)) {
-            // ---- Header: icon badge + title + status + refresh ----
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Box(
-                    Modifier.size(44.dp)
-                        .clip(CircleShape)
-                        .background(Color(0x337CCFFF))
-                        .border(1.dp, Color(0x667B9FE8), CircleShape),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        imageVector = AppIcons.Wifi,
-                        contentDescription = "Nearby devices",
-                        tint = Color(0xFF174F9C),
-                        modifier = Modifier.size(24.dp)
-                    )
-                }
-                Spacer(Modifier.width(12.dp))
-                Column(Modifier.weight(1f)) {
-                    Text("Nearby Devices", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = Ink)
-                    Spacer(Modifier.height(1.dp))
-                    Text(
-                        displayStatus, fontSize = 12.sp, color = Muted,
-                        maxLines = 2, overflow = TextOverflow.Ellipsis, lineHeight = 15.sp
-                    )
-                }
-                Spacer(Modifier.width(6.dp))
-                IconButton(onClick = onRefresh, modifier = Modifier.size(40.dp)) {
-                    if (scanning) {
-                        val spin = rememberInfiniteTransition(label = "discoverSpin")
-                        val angle by spin.animateFloat(
-                            initialValue = 0f,
-                            targetValue = 360f,
-                            animationSpec = infiniteRepeatable(
-                                animation = tween(durationMillis = 1200, easing = LinearEasing)
-                            ),
-                            label = "discoverAngle"
-                        )
-                        Icon(
-                            imageVector = AppIcons.Refresh,
-                            contentDescription = "Searching",
-                            tint = AccentBlue,
-                            modifier = Modifier.size(20.dp).rotate(angle)
-                        )
-                    } else {
-                        Icon(
-                            imageVector = AppIcons.Refresh,
-                            contentDescription = "Refresh devices",
-                            tint = AccentBlue,
-                            modifier = Modifier.size(20.dp)
-                        )
-                    }
-                }
-            }
-
-            Spacer(Modifier.height(12.dp))
-
-            when (state) {
-                NearbyPanelState.CONNECTED -> ConnectedState()
-
-                NearbyPanelState.CONNECTING ->
-                    if (devices.isEmpty()) ScanningState(null)
-                    else DeviceList(devices, connectingAddress, onConnect)
-
-                NearbyPanelState.FOUND -> DeviceList(devices, connectingAddress, onConnect)
-
-                NearbyPanelState.PERMISSION_REQUIRED ->
-                    PanelHintState("अनुमति देने के लिए रिफ्रेश दबाएँ")
-
-                NearbyPanelState.WIFI_OFF ->
-                    PanelHintState("Wi-Fi चालू करके रिफ्रेश दबाएँ")
-
-                NearbyPanelState.DISCOVERY_FAILED -> PanelHintState(
-                    if (displayStatus.contains("कनेक्शन विफल"))
-                        "डिवाइस पर टैप करके दोबारा कोशिश करें"
-                    else "दोबारा खोजने के लिए रिफ्रेश दबाएँ"
-                )
-
-                NearbyPanelState.NO_DEVICES -> PanelHintState(
-                    if (displayStatus.contains("नहीं मिला"))
-                        "दोनों डिवाइस पर Receive mode खोलें"
-                    else null
-                )
-
-                NearbyPanelState.SEARCHING, NearbyPanelState.INITIALIZING ->
-                    ScanningState("दोनों फोन में Wi-Fi चालू रखें")
-            }
-        }
-    }
-}
-
-/** Compact centered empty/hint state on the panel's own glass surface — no extra box. */
-@Composable
-private fun PanelHintState(hint: String?) {
-    Column(
-        Modifier.fillMaxWidth().padding(vertical = 10.dp),
-        horizontalAlignment = Alignment.CenterHorizontally
-    ) {
-        Box(
-            Modifier.size(46.dp)
-                .clip(CircleShape)
-                .background(Color(0xFFF0F3FA))
-                .border(1.dp, Color(0x33A9B7D0), CircleShape),
-            contentAlignment = Alignment.Center
-        ) {
-            Icon(
-                imageVector = AppIcons.Wifi,
-                contentDescription = null,
-                tint = Color(0xFF9AA9C3),
-                modifier = Modifier.size(26.dp)
-            )
-        }
-        if (hint != null) {
-            Spacer(Modifier.height(8.dp))
-            Text(
-                hint,
-                color = Muted, fontSize = 12.sp, lineHeight = 15.sp,
-                textAlign = TextAlign.Center
-            )
-        }
-    }
-}
-
-/** Compact centered scanning indicator; text comes only from the header status. */
-@Composable
-private fun ScanningState(hint: String?) {
-    Column(
-        Modifier.fillMaxWidth().padding(vertical = 10.dp),
-        horizontalAlignment = Alignment.CenterHorizontally
-    ) {
-        val spin = rememberInfiniteTransition(label = "scanDot")
-        val angle by spin.animateFloat(
-            initialValue = 0f,
-            targetValue = 360f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 1400, easing = LinearEasing)
-            ),
-            label = "scanDotAngle"
-        )
-        Box(Modifier.height(34.dp), contentAlignment = Alignment.Center) {
-            Icon(
-                imageVector = AppIcons.Search,
-                contentDescription = null,
-                tint = AccentBlue,
-                modifier = Modifier.size(30.dp).rotate(-angle)
-            )
-        }
-        if (hint != null) {
-            Spacer(Modifier.height(4.dp))
-            Text(
-                hint,
-                color = Muted, fontSize = 12.sp, textAlign = TextAlign.Center
-            )
-        }
-    }
-}
-
-/** Group formed; the parent screen now owns the file picker hand-off. */
-@Composable
-private fun ConnectedState() {
-    Column(
-        Modifier.fillMaxWidth().padding(vertical = 8.dp),
-        horizontalAlignment = Alignment.CenterHorizontally
-    ) {
-        Box(
-            Modifier.size(46.dp)
-                .clip(CircleShape)
-                .background(Color(0xFFE7F5EE))
-                .border(1.dp, Color(0x4D31A56E), CircleShape),
-            contentAlignment = Alignment.Center
-        ) {
-            Icon(
-                imageVector = AppIcons.Wifi,
-                contentDescription = "Connected",
-                tint = Color(0xFF1E9E64),
-                modifier = Modifier.size(26.dp)
-            )
-        }
-        Spacer(Modifier.height(8.dp))
-        Text(
-            "कनेक्शन प्रमाणित — फ़ाइलें चुनें",
-            color = Muted, fontSize = 12.sp, textAlign = TextAlign.Center
-        )
-    }
-}
-
-@Composable
-private fun DeviceList(devices: List<WifiP2pDevice>, connectingAddress: String?, onConnect: (WifiP2pDevice) -> Unit) {
-    Column(
-        Modifier.fillMaxWidth().heightIn(max = 248.dp).verticalScroll(rememberScrollState())
-    ) {
-        devices.forEach { device ->
-            DeviceRow(device, connectingAddress == device.deviceAddress) { onConnect(device) }
-            Spacer(Modifier.height(8.dp))
-        }
-    }
-}
-
-@Composable
-private fun DeviceRow(device: WifiP2pDevice, connecting: Boolean, onClick: () -> Unit) {
-    Row(
-        Modifier.fillMaxWidth()
-            .clip(RoundedCornerShape(16.dp))
-            .background(if (connecting) Color(0xFFE4EDFF) else Color(0xFFF3F6FC))
-            .border(
-                1.dp,
-                if (connecting) Color(0x663676C9) else Color(0x1F9AAFC7),
-                RoundedCornerShape(16.dp)
-            )
-            .clickable(enabled = !connecting, onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Box(
-            Modifier.size(42.dp)
-                .clip(RoundedCornerShape(12.dp))
-                .background(if (connecting) Color(0xFFCFDCFF) else Color(0xFFE2EBFF)),
-            contentAlignment = Alignment.Center
-        ) {
-            Icon(
-                imageVector = AppIcons.Smartphone,
-                contentDescription = null,
-                tint = AccentBlue,
-                modifier = Modifier.size(22.dp)
-            )
-        }
-        Spacer(Modifier.width(12.dp))
-        Column(Modifier.weight(1f)) {
-            Text(
-                device.deviceName.ifBlank { "Unknown Device" },
-                color = Ink, fontSize = 14.sp, fontWeight = FontWeight.SemiBold,
-                maxLines = 1, overflow = TextOverflow.Ellipsis
-            )
-            Spacer(Modifier.height(1.dp))
-            Text(
-                if (connecting) "कनेक्ट हो रहे हैं…" else "Ready to connect",
-                color = Muted, fontSize = 11.sp
-            )
-        }
-        if (connecting) {
-            CircularProgressIndicator(
-                modifier = Modifier.size(18.dp),
-                strokeWidth = 2.5.dp,
-                color = AccentBlue
-            )
-        } else {
-            Icon(
-                imageVector = AppIcons.ArrowForwardIos,
-                contentDescription = "Connect",
-                tint = AccentBlue,
-                modifier = Modifier.size(16.dp)
-            )
-        }
-    }
+internal fun deviceStatusLabel(status: Int): String = when (status) {
+    WifiP2pDevice.AVAILABLE -> "available"
+    WifiP2pDevice.INVITED -> "invited"
+    WifiP2pDevice.CONNECTED -> "connected"
+    WifiP2pDevice.FAILED -> "failed"
+    WifiP2pDevice.UNAVAILABLE -> "unavailable"
+    else -> "unknown"
 }

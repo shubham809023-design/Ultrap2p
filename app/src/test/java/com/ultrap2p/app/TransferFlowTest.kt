@@ -39,6 +39,14 @@ class TransferFlowTest {
     }
 
     @Test
+    fun transferPortMatchesServerDefault() {
+        val server = TcpTransport.Server(sessionToken = "")
+        val portField = TcpTransport.Server::class.java.getDeclaredField("port")
+        portField.isAccessible = true
+        assertEquals(P2pSession.TRANSFER_PORT, portField.getInt(server))
+    }
+
+    @Test
     fun tokensMatchHandlesCaseInsensitiveAndPadding() {
         val token = "0123456789abcdef0123456789abcdef"
         val upper = "0123456789ABCDEF0123456789ABCDEF"
@@ -100,5 +108,70 @@ class TransferFlowTest {
         assertEquals(2097152L, state.speedBytesPerSecond)
         assertEquals(1, state.fileIndex)
         assertEquals(2, state.fileCount)
+    }
+
+    @Test
+    fun isGroupUsableReusesWhenOwnerAddressMatches() {
+        val usable = P2pSession.isGroupUsable(
+            ownerAddress = "12:34:56:78:9A:BC",
+            clientAddresses = emptyList(),
+            networkName = "DIRECT-ab-UltraP2P",
+            ownerName = "ReceiverPhone",
+            targetAddress = "12:34:56:78:9A:BC",
+            targetName = "ReceiverPhone"
+        )
+        assertTrue(usable)
+    }
+
+    @Test
+    fun isGroupUsableReusesWhenClientAddressMatches() {
+        val usable = P2pSession.isGroupUsable(
+            ownerAddress = "FE:DC:BA:98:76:54",
+            clientAddresses = listOf("12:34:56:78:9A:BC"),
+            networkName = "DIRECT-ab-UltraP2P",
+            ownerName = "OtherPhone",
+            targetAddress = "12:34:56:78:9A:BC",
+            targetName = "ReceiverPhone"
+        )
+        assertTrue(usable)
+    }
+
+    @Test
+    fun isGroupUsableReusesWhenNameMatches() {
+        val usable = P2pSession.isGroupUsable(
+            ownerAddress = null,
+            clientAddresses = emptyList(),
+            networkName = "DIRECT-ReceiverPhone-UltraP2P",
+            ownerName = "ReceiverPhone",
+            targetAddress = "",
+            targetName = "ReceiverPhone"
+        )
+        assertTrue(usable)
+    }
+
+    @Test
+    fun isGroupUsableRejectsMismatchedOwner() {
+        val usable = P2pSession.isGroupUsable(
+            ownerAddress = "11:22:33:44:55:66",
+            clientAddresses = emptyList(),
+            networkName = "DIRECT-wrong-UltraP2P",
+            ownerName = "WrongPhone",
+            targetAddress = "AA:BB:CC:DD:EE:FF",
+            targetName = "TargetPhone"
+        )
+        assertFalse(usable)
+    }
+
+    @Test
+    fun isGroupUsableRejectsUnknownGroupWithoutPositiveEvidence() {
+        val usable = P2pSession.isGroupUsable(
+            ownerAddress = null,
+            clientAddresses = emptyList(),
+            networkName = null,
+            ownerName = null,
+            targetAddress = "AA:BB:CC:DD:EE:FF",
+            targetName = "TargetPhone"
+        )
+        assertFalse(usable)
     }
 }
