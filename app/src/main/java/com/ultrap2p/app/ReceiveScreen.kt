@@ -1,13 +1,10 @@
 package com.ultrap2p.app
 
 import android.Manifest
-import android.content.Intent
 import android.content.pm.PackageManager
-import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
-import android.provider.DocumentsContract
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -40,7 +37,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -54,30 +50,7 @@ private val Success    = Color(0xFF10B981)
 private val ActionBlue = Color(0xFF2563EB)
 private val Danger     = Color(0xFFDC2626)
 
-internal fun formatFolderLabel(raw: String): String {
-    val clean = if (raw.contains(":")) raw.substringAfterLast(":") else raw
-    return when {
-        clean.isBlank() || clean == "फ़ोल्डर नहीं चुना" -> "फ़ोल्डर नहीं चुना"
-        clean.length > 22 -> clean.takeLast(20)
-        else -> clean
-    }
-}
-
-private fun canAccessTreeUri(context: android.content.Context, uri: Uri): Boolean = try {
-    val children = DocumentsContract.buildChildDocumentsUriUsingTree(
-        uri, DocumentsContract.getTreeDocumentId(uri)
-    )
-    context.contentResolver.query(
-        children, arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID), null, null, null
-    )?.use { true } ?: false
-} catch (_: Exception) { false }
-
-private fun hasPersistedTreePermission(context: android.content.Context, uri: Uri): Boolean =
-    try {
-        context.contentResolver.persistedUriPermissions.any {
-            it.uri == uri && it.isReadPermission && it.isWritePermission
-        }
-    } catch (_: Exception) { false }
+internal fun formatFolderLabel(): String = "Download/UltraP2P"
 
 @Composable
 private fun InfoCard(
@@ -253,7 +226,7 @@ internal fun UltraP2PReceiveScreen(
         scope.launch {
             try {
                 startReceiverSession(
-                    context, p2pManager, server,
+                    context, p2pManager, server, scope,
                     { groupName = it }, { p2pAddressLabel = it },
                     { msg ->
                         status = msg
@@ -276,56 +249,9 @@ internal fun UltraP2PReceiveScreen(
         else status = "Wi-Fi Direct permission नहीं मिली। Settings में अनुमति दें और फिर स्क्रीन दोबारा खोलें।"
     }
 
-    var destinationLabel by remember { mutableStateOf("फ़ोल्डर नहीं चुना") }
-    var destinationValid by remember { mutableStateOf(false) }
-
-    fun applyDestination(uri: Uri) {
-        try {
-            context.contentResolver.takePersistableUriPermission(
-                uri, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
-            )
-            if (!canAccessTreeUri(context, uri)) {
-                throw IllegalStateException("चुना गया फ़ोल्डर उपलब्ध नहीं है")
-            }
-            server.setDestination(context.contentResolver, uri)
-            context.getSharedPreferences("ultrap2p", android.content.Context.MODE_PRIVATE)
-                .edit().putString("receive_tree_uri", uri.toString()).apply()
-            destinationLabel = uri.lastPathSegment ?: "फ़ोल्डर चुना गया"
-            destinationValid = true
-            status = "Receive folder selected"
-            if (!receiverReady && !isStartingSession &&
-                p2pPermissions.all { ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED }
-            ) {
-                launchReceiverSession()
-            }
-        } catch (e: Exception) {
-            server.clearDestination()
-            destinationValid = false
-            destinationLabel = "फ़ोल्डर नहीं चुना"
-            status = "Folder error: ${e.message ?: "permission failed"} — दोबारा फ़ोल्डर चुनें"
-        }
-    }
-
-    val folderPicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocumentTree()
-    ) { uri -> if (uri != null) applyDestination(uri) }
-
     LaunchedEffect(Unit) {
-        val saved = context.getSharedPreferences("ultrap2p", android.content.Context.MODE_PRIVATE)
-            .getString("receive_tree_uri", null)
-        if (saved != null) {
-            val restored = Uri.parse(saved)
-            if (hasPersistedTreePermission(context, restored) && canAccessTreeUri(context, restored)) {
-                server.setDestination(context.contentResolver, restored)
-                destinationLabel = restored.lastPathSegment ?: "फ़ोल्डर चुना गया"
-                destinationValid = true
-            } else {
-                destinationValid = false
-                destinationLabel = "फ़ोल्डर नहीं चुना"
-                status = "पुराने Receive Folder की अनुमति समाप्त हो गई; दोबारा फ़ोल्डर चुनें।"
-            }
-        }
         p2pManager.register()
+        WifiDirectSessionController.register(p2pManager)
         val granted = p2pPermissions.all { ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED }
         if (granted) launchReceiverSession() else permissionLauncher.launch(p2pPermissions)
     }
@@ -343,7 +269,7 @@ internal fun UltraP2PReceiveScreen(
         if (!receiverReady) return@LaunchedEffect
         while (receiverReady) {
             delay(500L)
-            val now = System.currentTimeMillis()
+            val now = monotonicNowMs()
             val shouldTimeout = receiverShouldDisconnect(
                 now = now,
                 receiverReady = receiverReady,
@@ -361,6 +287,7 @@ internal fun UltraP2PReceiveScreen(
                 try { p2pManager.cancelPending() } catch (_: Exception) { }
                 try { p2pManager.removeGroup() } catch (_: Exception) { }
                 try { p2pManager.awaitGroupCleared(1500) } catch (_: Exception) { }
+                WifiDirectSessionController.unregister(p2pManager)
                 try { p2pManager.unregister() } catch (_: Exception) { }
                 serverRunning = false; receiverReady = false
                 status = "Timeout; Wi-Fi Direct डिस्कनेक्ट हो गया।"
@@ -383,8 +310,9 @@ internal fun UltraP2PReceiveScreen(
             val wasRunning = serverRunning
             try { server.cancelCurrentTransfer() } catch (_: Exception) { }
             server.stop(); serverJob?.cancel()
+            WifiDirectSessionController.unregister(p2pManager)
             try { p2pManager.unregister() } catch (_: Exception) { }
-            AppScopes.cleanup.launch {
+            pendingReceiverCleanupJob = AppScopes.cleanup.launch {
                 try { p2pManager.cancelPending() } catch (_: Exception) { }
                 try { p2pManager.removeGroup() } catch (_: Exception) { }
                 try { p2pManager.awaitGroupCleared(1500) } catch (_: Exception) { }
@@ -438,7 +366,7 @@ internal fun UltraP2PReceiveScreen(
             Row(
                 Modifier.fillMaxWidth().height(48.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+                horizontalArrangement = Arrangement.Start
             ) {
                 Box(
                     Modifier
@@ -447,29 +375,13 @@ internal fun UltraP2PReceiveScreen(
                         .background(Glass, CircleShape)
                         .border(1.dp, Color(0xFFFFFFFF), CircleShape)
                         .clip(CircleShape)
-                        .clickable(onClick = onBack),
+                        .clickable { if (isReceiving || serverRunning || receiverReady) confirmExitDialog = true else onBack() },
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
                         AppIcons.ArrowForwardIos, "Back",
                         tint = Ink,
                         modifier = Modifier.size(16.dp).rotate(180f)
-                    )
-                }
-                Box(
-                    Modifier
-                        .size(44.dp)
-                        .shadow(8.dp, CircleShape, ambientColor = Color(0x1A000000), spotColor = Color(0x1A000000))
-                        .background(Glass, CircleShape)
-                        .border(1.dp, Color(0xFFFFFFFF), CircleShape)
-                        .clip(CircleShape)
-                        .clickable { folderPicker.launch(null) },
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        AppIcons.FolderOpen, "Choose receive folder",
-                        tint = ActionBlue,
-                        modifier = Modifier.size(20.dp)
                     )
                 }
             }
@@ -590,23 +502,17 @@ internal fun UltraP2PReceiveScreen(
             InfoCard(
                 icon = AppIcons.FolderOpen,
                 title = "Save Location",
-                subtitle = formatFolderLabel(destinationLabel),
-                subtitleColor = if (destinationValid) Muted else Danger,
+                subtitle = "फ़ाइलें यहाँ सहेजी जाएँगी: ${formatFolderLabel()}",
+                subtitleColor = Muted,
                 accentStart = Color(0xFFA78BFA),
                 accentEnd = Color(0xFF7C3AED),
-                onClick = { folderPicker.launch(null) }
-            ) {
-                Icon(AppIcons.ArrowForwardIos, "Change folder", tint = Muted, modifier = Modifier.size(14.dp))
-            }
+                onClick = null
+            ) { }
 
             Spacer(Modifier.height(16.dp))
 
             val active = serverRunning && receiverReady
-            val dotColor = when {
-                active -> Success
-                !destinationValid -> Danger
-                else -> ActionBlue
-            }
+            val dotColor = if (active) Success else ActionBlue
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Surface(
                     modifier = Modifier.weight(1f).height(50.dp),
@@ -738,16 +644,21 @@ internal fun UltraP2PReceiveScreen(
 
 /**
  * Intentional Architecture: Receiver Session & Server Lifecycle.
- * - Starts when ReceiveScreen has a valid SAF destination folder and Wi-Fi Direct
- *   permissions (plus system Location on Android 10-12).
+ * - Starts when ReceiveScreen has Wi-Fi Direct permissions (plus system Location
+ *   on Android 10-12). Files are staged in app-private temp storage for resume and
+ *   published to MediaStore.Downloads (`Download/UltraP2P/`) once SHA-256 verified.
  * - Creates/reuses a Receiver-owned Wi-Fi Direct group, resolves the P2P IPv4
  *   address, and starts TcpTransport.Server on port 45821.
  * - Stops on user Back/exit, 3m/30s idle timeout, or Wi-Fi Direct disconnect.
  */
+@Volatile
+private var pendingReceiverCleanupJob: kotlinx.coroutines.Job? = null
+
 private suspend fun startReceiverSession(
     context: android.content.Context,
     manager: WifiDirectManager,
     server: TcpTransport.Server,
+    serverScope: kotlinx.coroutines.CoroutineScope,
     setGroupName: (String) -> Unit,
     setAddress: (String) -> Unit,
     setStatus: (String) -> Unit,
@@ -757,11 +668,9 @@ private suspend fun startReceiverSession(
 ) {
     try {
         setReady(false)
-        if (!server.hasDestination()) {
-            setStatus("पहले Receive Folder चुनें, फिर रिसीव सेशन शुरू करें।")
-            return
-        }
+        try { pendingReceiverCleanupJob?.join() } catch (_: Exception) { }
         manager.register()
+        WifiDirectSessionController.register(manager)
         if (!manager.isSystemLocationEnabled()) {
             setStatus("Location सेवा बंद है — Android 10–12 में Wi-Fi Direct के लिए Location चालू करें।")
             return
@@ -799,7 +708,7 @@ private suspend fun startReceiverSession(
         )
         setAddress(p2pAddress.hostAddress ?: "P2P IP")
         setStatus("Wi-Fi Direct तैयार; TCP server शुरू हो रहा है…")
-        setServerJob(CoroutineScope(Dispatchers.Main).launch {
+        setServerJob(serverScope.launch(Dispatchers.Main) {
             try {
                 server.start(
                     onStatus = { message ->
@@ -809,7 +718,8 @@ private suspend fun startReceiverSession(
                         }
                     },
                     onProgress = onProgress,
-                    bindAddress = p2pAddress
+                    bindAddress = p2pAddress,
+                    context = context.applicationContext
                 )
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e

@@ -53,6 +53,7 @@ fun TransferProgressScreen(
     state: TransferUiState,
     onCancel: () -> Unit,
     onClose: () -> Unit,
+    onRetry: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val bg = Color(0xFF081421)
@@ -197,6 +198,28 @@ fun TransferProgressScreen(
                 androidx.compose.material3.Icon(AppIcons.Cancel, contentDescription = null)
                 Spacer(Modifier.size(8.dp))
                 Text("Cancel Transfer", fontWeight = FontWeight.Bold)
+            }
+        } else if (state.status == TransferUiStatus.FAILED && onRetry != null) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                OutlinedButton(
+                    onClick = onRetry,
+                    modifier = Modifier.weight(1f).height(52.dp),
+                    shape = RoundedCornerShape(16.dp),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = cyan)
+                ) {
+                    Text("Retry", fontWeight = FontWeight.Bold)
+                }
+                Button(
+                    onClick = onClose,
+                    modifier = Modifier.weight(1f).height(52.dp),
+                    shape = RoundedCornerShape(16.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = cyan, contentColor = bg)
+                ) {
+                    Text("Done", fontWeight = FontWeight.Bold)
+                }
             }
         } else {
             Button(

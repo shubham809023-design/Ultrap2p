@@ -1,9 +1,12 @@
 package com.ultrap2p.app
 
 import android.content.ContentResolver
+import android.content.ContentValues
+import android.content.Context
 import android.database.Cursor
 import android.net.Uri
 import android.provider.DocumentsContract
+import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.webkit.MimeTypeMap
 import kotlinx.coroutines.CancellationException
@@ -17,6 +20,9 @@ import java.io.BufferedOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.io.EOFException
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.io.IOException
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -38,6 +44,8 @@ data class TransferProgressData(
     val fileCount: Int = 1,
     val detail: String = ""
 )
+
+internal fun monotonicNowMs(): Long = System.nanoTime() / 1_000_000L
 
 private typealias Header = Protocol.Header
 
@@ -71,6 +79,8 @@ object TcpTransport {
     private const val STREAM_BUFFER = 256 * 1024      // user-space socket stream buffer
     private const val FILE_WRITE_BUFFER = 512 * 1024  // receiver-side SAF write buffer
     private const val UI_UPDATE_INTERVAL_MS = 150L    // throttle for onStatus/onProgress
+    private const val PART_RETENTION_MS = 7L * 24L * 60L * 60L * 1000L
+    private const val CONTENT_TAG_SAMPLE_BYTES = 64 * 1024
 
     private fun tuneSocket(socket: Socket) {
         try { socket.tcpNoDelay = true } catch (_: Exception) { }
@@ -194,7 +204,7 @@ object TcpTransport {
             socket.bind(InetSocketAddress(localBindAddress, 0))
             socket.connect(InetSocketAddress(host.trim(), port), TIMEOUT_MS)
             socket.soTimeout = TIMEOUT_MS
-            val lastActivity = AtomicLong(System.currentTimeMillis())
+            val lastActivity = AtomicLong(monotonicNowMs())
             val idleLimit = AtomicLong(IDLE_TIMEOUT_MS)
             // Blocking socket reads do not automatically stop when the calling
             // coroutine is cancelled. Keep the Job reference and close the socket
@@ -205,7 +215,7 @@ object TcpTransport {
             }
             val watchdogTask = watchdog.scheduleAtFixedRate({
                 if (!transferContext.isActive ||
-                    System.currentTimeMillis() - lastActivity.get() > idleLimit.get()
+                    monotonicNowMs() - lastActivity.get() > idleLimit.get()
                 ) {
                     try { socket.close() } catch (_: Exception) { }
                 }
@@ -214,7 +224,7 @@ object TcpTransport {
                 val out = wrapOut(socket)
                 val input = wrapIn(socket)
                 writeFrame(out, HELLO, token.toByteArray(Charsets.US_ASCII))
-                lastActivity.set(System.currentTimeMillis())
+                lastActivity.set(monotonicNowMs())
                 val helloResponse = readHeader(input)
                 if (helloResponse.type != HELLO_OK || helloResponse.size != 0) throw SecurityException("Receiver ने session token अस्वीकार किया।")
                 val buffer = ByteArray(CHUNK_SIZE) // reused for every chunk
@@ -235,11 +245,12 @@ object TcpTransport {
                     // network link, but keep both the socket and watchdog bounded.
                     idleLimit.set(READY_TIMEOUT_MS.toLong())
                     try { socket.soTimeout = READY_TIMEOUT_MS } catch (_: Exception) { }
-                    val meta = Protocol.encodeFileMeta(name, size, index + 1, uris.size)
+                    val contentTag = computeContentTag(resolver, uri)
+                    val meta = Protocol.encodeFileMeta(name, size, index + 1, uris.size, contentTag)
                     writeFrame(out, FILE_BEGIN, meta)
-                    lastActivity.set(System.currentTimeMillis())
+                    lastActivity.set(monotonicNowMs())
                     val ready = readHeader(input)
-                    lastActivity.set(System.currentTimeMillis())
+                    lastActivity.set(monotonicNowMs())
                     if (ready.type == FILE_RESULT) {
                         val message = fileResultMessage(input, ready)
                         throw IllegalStateException(message.ifBlank { "Receiver ने फ़ाइल स्वीकार नहीं की।" })
@@ -278,7 +289,7 @@ object TcpTransport {
                                 if (count == 0) continue
                                 digest.update(buffer, 0, count)
                                 skipped += count
-                                lastActivity.set(System.currentTimeMillis())
+                                lastActivity.set(monotonicNowMs())
                             }
                             if (skipped != resumeOffset) {
                                 throw IllegalStateException("फ़ाइल में बदलाव हुआ; resume विफल ($skipped != $resumeOffset)")
@@ -293,7 +304,7 @@ object TcpTransport {
                             digest.update(buffer, 0, count)
                             writeTransferFrame(out, input, FILE_CHUNK, buffer, count, flush = false)
                             sent += count
-                            val now = System.currentTimeMillis()
+                            val now = monotonicNowMs()
                             lastActivity.set(now)
                             if (now - lastUi >= UI_UPDATE_INTERVAL_MS) {
                                 lastUi = now
@@ -313,7 +324,7 @@ object TcpTransport {
                     idleLimit.set(FINALIZE_TIMEOUT_MS.toLong())
                     try { socket.soTimeout = FINALIZE_TIMEOUT_MS } catch (_: Exception) { }
                     writeTransferFrame(out, input, FILE_END, digest.digest())
-                    lastActivity.set(System.currentTimeMillis())
+                    lastActivity.set(monotonicNowMs())
                     onProgress(TransferProgressData(
                         mode = "SEND", status = "VERIFYING", fileName = name,
                         transferredBytes = if (size >= 0L) size else sent,
@@ -321,7 +332,7 @@ object TcpTransport {
                         detail = "SHA-256 verification…"
                     ))
                     val rh = readHeader(input)
-                    lastActivity.set(System.currentTimeMillis())
+                    lastActivity.set(monotonicNowMs())
                     val resultMessage = fileResultMessage(input, rh)
                     if (resultMessage.isNotBlank()) throw IllegalStateException(resultMessage)
                     completed++
@@ -343,6 +354,25 @@ object TcpTransport {
                 watchdogTask.cancel(true)
                 watchdog.shutdownNow()
             }
+        }
+    }
+
+    private fun computeContentTag(resolver: ContentResolver, uri: Uri): String {
+        return try {
+            val digest = MessageDigest.getInstance("SHA-256")
+            val buf = ByteArray(16 * 1024)
+            var remaining = CONTENT_TAG_SAMPLE_BYTES
+            resolver.openInputStream(uri)?.use { stream ->
+                while (remaining > 0) {
+                    val n = stream.read(buf, 0, minOf(buf.size, remaining))
+                    if (n <= 0) break
+                    digest.update(buf, 0, n)
+                    remaining -= n
+                }
+            } ?: return ""
+            digest.digest().take(8).joinToString("") { "%02x".format(it) }
+        } catch (_: Exception) {
+            ""
         }
     }
 
@@ -376,15 +406,14 @@ object TcpTransport {
     }
 
     class Server(private val port: Int = 45821, @Volatile var sessionToken: String) {
+        private val lifecycleLock = Any()
         @Volatile private var serverSocket: ServerSocket? = null
         @Volatile private var activeClient: Socket? = null
         @Volatile private var stopped: Boolean = false
-        @Volatile private var treeUri: Uri? = null
-        @Volatile private var resolver: ContentResolver? = null
         /** Timestamp of the last authenticated sender activity, used by the receiver idle timeout. */
-        @Volatile var lastActivityAt: Long = System.currentTimeMillis()
+        @Volatile var lastActivityAt: Long = monotonicNowMs()
             private set
-        @Volatile var serverStartedAt: Long = System.currentTimeMillis()
+        @Volatile var serverStartedAt: Long = monotonicNowMs()
             private set
         @Volatile var hasAuthenticatedSender: Boolean = false
             private set
@@ -402,25 +431,57 @@ object TcpTransport {
          *   is open, but cap at 10 minutes so a lost PREPARE_END cannot leak the
          *   receiver group indefinitely.
          */
-        fun isSenderSelectingFiles(now: Long = System.currentTimeMillis()): Boolean =
+        fun isSenderSelectingFiles(now: Long = monotonicNowMs()): Boolean =
             senderSelectingFiles && senderSelectingSince > 0L && now - senderSelectingSince < 10 * 60_000L
 
-        fun setDestination(contentResolver: ContentResolver, uri: Uri) {
-            resolver = contentResolver
-            treeUri = uri
+        private fun pruneStalePartFiles(tempDir: File, nowWallMs: Long = System.currentTimeMillis()) {
+            val files = tempDir.listFiles() ?: return
+            for (file in files) {
+                if (!file.isFile || !file.name.endsWith(Protocol.PART_EXTENSION)) continue
+                val modified = file.lastModified()
+                if (modified > 0L && nowWallMs - modified > PART_RETENTION_MS) {
+                    try { file.delete() } catch (_: Exception) { }
+                }
+            }
         }
 
-        fun clearDestination() {
-            treeUri = null
-            resolver = null
+        private fun tempReceiveDirectory(context: Context): File {
+            val base = context.getExternalFilesDir(null)
+                ?: throw IllegalStateException("App-private storage उपलब्ध नहीं।")
+            val dir = File(base, "UltraP2P")
+            if (!dir.exists() && !dir.mkdirs() && !dir.isDirectory) {
+                throw IllegalStateException("Temp फ़ोल्डर नहीं बन सका।")
+            }
+            return dir
         }
 
-        fun hasDestination(): Boolean = treeUri != null && resolver != null
+        private fun queryCompletedDownloadNames(resolver: ContentResolver): Set<String> {
+            val names = HashSet<String>()
+            var c: Cursor? = null
+            try {
+                c = resolver.query(
+                    DOWNLOADS_COLLECTION,
+                    arrayOf(MediaStore.Downloads.DISPLAY_NAME),
+                    "(${MediaStore.Downloads.RELATIVE_PATH}=? OR ${MediaStore.Downloads.RELATIVE_PATH}=?) AND ${MediaStore.Downloads.IS_PENDING}=0",
+                    arrayOf(RELATIVE_PATH, RELATIVE_PATH_NO_SLASH),
+                    null
+                )
+                while (c != null && c.moveToNext()) {
+                    val name = c.getString(0)
+                    if (!name.isNullOrBlank()) names.add(name)
+                }
+            } catch (_: Exception) {
+            } finally {
+                c?.close()
+            }
+            return names
+        }
 
         suspend fun start(
             onStatus: (String) -> Unit,
             onProgress: (TransferProgressData) -> Unit = {},
-            bindAddress: InetAddress
+            bindAddress: InetAddress,
+            context: Context
         ) = withContext(Dispatchers.IO) {
             val serverContext = currentCoroutineContext()
             val cancellationWatcher = Executors.newSingleThreadScheduledExecutor { runnable ->
@@ -438,25 +499,42 @@ object TcpTransport {
             // Never leak a second listener on the same Server instance (e.g. Retry
             // tapped while a previous start is still active). Restart must go
             // through stop() first, which closes the existing socket.
-            if (serverSocket != null && !stopped) {
-                onStatus("Listening on port $port")
-                return@withContext
+            val staleSocket: ServerSocket? = synchronized(lifecycleLock) {
+                if (serverSocket != null && !stopped) {
+                    onStatus("Listening on port $port")
+                    return@withContext
+                }
+                val previous = serverSocket
+                serverSocket = null
+                stopped = false
+                sessionToken = ""
+                hasAuthenticatedSender = false
+                queueCompleted = false
+                senderSelectingFiles = false
+                senderSelectingSince = 0L
+                transferInProgress = false
+                serverStartedAt = monotonicNowMs()
+                lastActivityAt = serverStartedAt
+                previous
             }
-            stopped = false
-            sessionToken = ""
-            hasAuthenticatedSender = false
-            queueCompleted = false
-            senderSelectingFiles = false
-            senderSelectingSince = 0L
-            transferInProgress = false
-            serverStartedAt = System.currentTimeMillis()
-            lastActivityAt = serverStartedAt
+            try { staleSocket?.close() } catch (_: Exception) { }
+            try { pruneStalePartFiles(tempReceiveDirectory(context)) } catch (_: Exception) { }
             ServerSocket().use { server ->
                 server.reuseAddress = true
                 // Must be set before bind; accepted sockets inherit it.
                 try { server.receiveBufferSize = SOCKET_BUFFER } catch (_: Exception) { }
                 server.bind(InetSocketAddress(bindAddress, port))
-                serverSocket = server
+                val acceptedListener = synchronized(lifecycleLock) {
+                    if (stopped) {
+                        false
+                    } else {
+                        serverSocket = server
+                        true
+                    }
+                }
+                if (!acceptedListener) {
+                    return@withContext
+                }
                 onStatus("Listening on port $port")
                 try {
                     while (!stopped && currentCoroutineContext().isActive) {
@@ -468,7 +546,7 @@ object TcpTransport {
                                     tuneSocket(client)
                                     try { client.sendBufferSize = SOCKET_BUFFER } catch (_: Exception) { }
                                     client.soTimeout = TIMEOUT_MS
-                                    handleClient(client, onStatus, onProgress)
+                                    handleClient(client, context, onStatus, onProgress)
                                 } finally {
                                     if (activeClient === client) activeClient = null
                                 }
@@ -483,9 +561,11 @@ object TcpTransport {
                     }
                 } finally {
                     // Only clear state if this call still owns the listener.
-                    if (serverSocket === server) {
-                        serverSocket = null
-                        stopped = true
+                    synchronized(lifecycleLock) {
+                        if (serverSocket === server) {
+                            serverSocket = null
+                            stopped = true
+                        }
                     }
                 }
             }
@@ -501,6 +581,7 @@ object TcpTransport {
          */
         private fun handleClient(
             client: Socket,
+            context: Context,
             onStatus: (String) -> Unit,
             onProgress: (TransferProgressData) -> Unit
         ) {
@@ -518,7 +599,12 @@ object TcpTransport {
             if (sessionToken.isBlank()) {
                 sessionToken = receivedToken
             } else if (!tokensMatch(sessionToken, receivedToken)) {
-                val receiverIdle = !transferInProgress && !senderSelectingFiles
+                val now = monotonicNowMs()
+                if (senderSelectingFiles && !isSenderSelectingFiles(now)) {
+                    senderSelectingFiles = false
+                    senderSelectingSince = 0L
+                }
+                val receiverIdle = !transferInProgress && !isSenderSelectingFiles(now)
                 if (receiverIdle) {
                     sessionToken = receivedToken
                 } else {
@@ -529,7 +615,7 @@ object TcpTransport {
             // A new authenticated connection starts a new queue window; QUEUE_END
             // must not leave this flag set across batches.
             queueCompleted = false
-            lastActivityAt = System.currentTimeMillis() // sender authenticated; it may now be selecting files
+            lastActivityAt = monotonicNowMs() // sender authenticated; it may now be selecting files
             writeFrame(out, HELLO_OK)
             while (true) {
                 val h = try { readHeader(input) } catch (_: EOFException) { return }
@@ -538,13 +624,13 @@ object TcpTransport {
                         if (h.size != 0) throw IllegalStateException("Invalid queue-end frame")
                         queueCompleted = true
                         senderSelectingFiles = false
-                        lastActivityAt = System.currentTimeMillis()
+                        lastActivityAt = monotonicNowMs()
                         return
                     }
                     PREPARE_START -> {
                         if (h.size != 0) throw IllegalStateException("Invalid preparation frame")
                         senderSelectingFiles = true
-                        senderSelectingSince = System.currentTimeMillis()
+                        senderSelectingSince = monotonicNowMs()
                         lastActivityAt = senderSelectingSince
                         return
                     }
@@ -552,24 +638,24 @@ object TcpTransport {
                         if (h.size != 0) throw IllegalStateException("Invalid preparation frame")
                         senderSelectingFiles = false
                         senderSelectingSince = 0L
-                        lastActivityAt = System.currentTimeMillis()
+                        lastActivityAt = monotonicNowMs()
                         return
                     }
                     FILE_BEGIN -> {
                         senderSelectingFiles = false
                         senderSelectingSince = 0L
-                        lastActivityAt = System.currentTimeMillis()
+                        lastActivityAt = monotonicNowMs()
                         transferInProgress = true
                         try {
-                            receiveFile(client, input, out, h, onStatus) { progress ->
+                            receiveFile(client, context, input, out, h, onStatus) { progress ->
                                 if (progress.status == "TRANSFERRING" || progress.status == "VERIFYING") {
-                                    lastActivityAt = System.currentTimeMillis()
+                                    lastActivityAt = monotonicNowMs()
                                 }
                                 onProgress(progress)
                             }
                         } finally {
                             transferInProgress = false
-                            lastActivityAt = System.currentTimeMillis()
+                            lastActivityAt = monotonicNowMs()
                         }
                     }
                     else -> throw IllegalStateException("Authentication के बाद unsupported frame: ${h.type}")
@@ -579,6 +665,7 @@ object TcpTransport {
 
         private fun receiveFile(
             client: Socket,
+            context: Context,
             input: DataInputStream,
             out: DataOutputStream,
             h: Header,
@@ -590,8 +677,7 @@ object TcpTransport {
             var fileIndex = 1
             var fileCount = 1
             var receivedBytes = 0L
-            var doc: Uri? = null
-            var cr: ContentResolver? = null
+            var partFile: File? = null
             var verified = false
             var readySent = false
             var failureResponseSent = false
@@ -599,19 +685,24 @@ object TcpTransport {
 
             try {
                 val meta = readPayload(input, h)
-                val tree = treeUri ?: throw IllegalStateException("पहले Receive Folder चुनें।")
-                cr = resolver ?: throw IllegalStateException("Storage resolver उपलब्ध नहीं।")
+                val tempDir = tempReceiveDirectory(context)
                 val fileMeta = Protocol.decodeFileMeta(meta)
                 expectedSize = fileMeta.size
                 safeName = sanitizeFileName(fileMeta.name)
                 fileIndex = fileMeta.fileIndex
                 fileCount = fileMeta.fileCount
-                // Strict file identity: include expected size in part name to prevent collision with different files
-                val sizeSpecificPartName = if (expectedSize > 0L) "$safeName.$expectedSize${Protocol.PART_EXTENSION}" else "$safeName${Protocol.PART_EXTENSION}"
+                // Strict file identity: include expected size and optional content tag
+                // (first 64 KiB SHA-256 prefix) to avoid colliding same-name/same-size files.
+                val safeTag = fileMeta.contentTag
+                    .filter { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
+                    .lowercase()
+                    .take(16)
+                val sizeSpecificPartName = when {
+                    expectedSize > 0L && safeTag.isNotEmpty() -> "$safeName.$expectedSize.$safeTag${Protocol.PART_EXTENSION}"
+                    expectedSize > 0L -> "$safeName.$expectedSize${Protocol.PART_EXTENSION}"
+                    else -> "$safeName${Protocol.PART_EXTENSION}"
+                }
                 val legacyPartName = "$safeName${Protocol.PART_EXTENSION}"
-                val parent = DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree))
-                val ext = safeName.substringAfterLast('.', "").lowercase()
-                val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream"
 
                 onProgress(TransferProgressData(
                     mode = "RECEIVE", status = "TRANSFERRING", fileName = safeName,
@@ -619,38 +710,40 @@ object TcpTransport {
                     fileIndex = fileIndex, fileCount = fileCount, detail = "फ़ाइल प्राप्त करने की तैयारी…"
                 ))
 
-                // Check for existing partial file to resume: check size-specific part first, then legacy
-                val existingPart = findExistingFile(cr, tree, sizeSpecificPartName)
-                    ?: (if (expectedSize > 0L) findExistingFile(cr, tree, legacyPartName) else null)
+                // Check for existing partial file in app-private temp dir to resume.
+                // Tagged transfers never fall back to an untagged legacy part file.
+                val existingPart = findExistingPartFile(tempDir, sizeSpecificPartName)
+                    ?: (if (safeTag.isEmpty() && expectedSize > 0L) findExistingPartFile(tempDir, legacyPartName) else null)
                 val digest = MessageDigest.getInstance("SHA-256")
                 var resumeOffset = 0L
-                var outputStreamMode = "w"
+                var appendMode = false
 
-                if (existingPart != null && expectedSize > 0L && existingPart.size > 0L && existingPart.size < expectedSize) {
+                if (existingPart != null && expectedSize > 0L && existingPart.length() > 0L && existingPart.length() <= expectedSize) {
+                    val existingSize = existingPart.length()
                     var preRead = 0L
                     var prefixValid = false
                     try {
-                        cr.openInputStream(existingPart.uri)?.use { inStream ->
+                        FileInputStream(existingPart).use { inStream ->
                             val buf = ByteArray(CHUNK_SIZE)
-                            while (preRead < existingPart.size) {
-                                val toRead = minOf(buf.size.toLong(), existingPart.size - preRead).toInt()
+                            while (preRead < existingSize) {
+                                val toRead = minOf(buf.size.toLong(), existingSize - preRead).toInt()
                                 val count = inStream.read(buf, 0, toRead)
                                 if (count <= 0) break
                                 digest.update(buf, 0, count)
                                 preRead += count
-                                lastActivityAt = System.currentTimeMillis()
+                                lastActivityAt = monotonicNowMs()
                             }
                         }
-                        if (preRead == existingPart.size) prefixValid = true
+                        if (preRead == existingSize) prefixValid = true
                     } catch (_: Exception) {
                         prefixValid = false
                     }
 
                     if (prefixValid) {
-                        resumeOffset = existingPart.size
-                        doc = existingPart.uri
+                        resumeOffset = existingSize
+                        partFile = existingPart
                         receivedBytes = resumeOffset
-                        outputStreamMode = "wa"
+                        appendMode = true
                         onProgress(TransferProgressData(
                             mode = "RECEIVE", status = "TRANSFERRING", fileName = safeName,
                             transferredBytes = resumeOffset, totalBytes = expectedSize,
@@ -659,36 +752,19 @@ object TcpTransport {
                         ))
                     } else {
                         digest.reset()
-                        try { DocumentsContract.deleteDocument(cr, existingPart.uri) } catch (_: Exception) { }
+                        try { existingPart.delete() } catch (_: Exception) { }
                     }
                 }
 
-                if (doc == null) {
-                    doc = DocumentsContract.createDocument(cr, parent, mime, sizeSpecificPartName)
-                        ?: throw IllegalStateException("फ़ाइल बनाने में विफल: $safeName")
-                    outputStreamMode = "w"
+                if (partFile == null) {
+                    partFile = File(tempDir, sizeSpecificPartName)
+                    appendMode = false
                 }
 
-                var raw: java.io.OutputStream? = null
-                if (outputStreamMode == "wa") {
-                    raw = try { cr.openOutputStream(doc, "wa") } catch (_: Exception) { null }
-                        ?: try { cr.openOutputStream(doc, "a") } catch (_: Exception) { null }
-                    if (raw == null) {
-                        // The provider cannot append. Never open a resumed file with
-                        // "w" while claiming a resume offset: that would silently
-                        // truncate the existing part and corrupt the transfer.
-                        raw = cr.openOutputStream(doc, "w")
-                        digest.reset()
-                        resumeOffset = 0L
-                        receivedBytes = 0L
-                    }
-                }
-                if (raw == null) {
-                    raw = cr.openOutputStream(doc, "w")
-                        ?: throw IllegalStateException("Destination file नहीं खुली।")
-                }
+                val targetPart = partFile
+                val raw = FileOutputStream(targetPart, appendMode)
+                var expectedHash: ByteArray? = null
 
-                // Buffered so the slow SAF/ContentProvider path sees fewer, larger writes.
                 BufferedOutputStream(raw, FILE_WRITE_BUFFER).use { output ->
                     // READY with resume offset to sender
                     writeFrame(out, READY, Protocol.encodeReady(resumeOffset))
@@ -729,7 +805,7 @@ object TcpTransport {
                                     discardPartial = true
                                     throw IllegalStateException("File size mismatch")
                                 }
-                                val now = System.currentTimeMillis()
+                                val now = monotonicNowMs()
                                 if (now - lastUi >= UI_UPDATE_INTERVAL_MS) {
                                     lastUi = now
                                     onStatus("रिसीव हो रही है: $safeName — $total bytes")
@@ -756,6 +832,7 @@ object TcpTransport {
                                     discardPartial = true
                                     throw IllegalStateException("File size mismatch")
                                 }
+                                expectedHash = hash
                                 verified = true
                                 break
                             }
@@ -765,71 +842,71 @@ object TcpTransport {
                             }
                         }
                     }
-                } // use{} flushes and closes the file before FILE_RESULT is sent
+                    output.flush()
+                } // use{} flushes and closes the temp file before publishing to MediaStore
 
-                // Intentional Feature: SAF Rename & Fallback Copy Data Integrity.
-                // - Normal path: atomic renameDocument() of the SHA-256 verified .ultrap2p_part.
-                // - Fallback path: if the SAF provider rejects renameDocument(), copy into a
-                //   new finalDoc and verify size before deleting .ultrap2p_part.
-                // - Known gap (BUG-06): fallback copy currently checks querySize() only and
-                //   does not re-compute SHA-256 on finalDoc. Do not weaken verification;
-                //   add post-copy SHA-256 verification when approved.
-                // Transfer verified: rename .ultrap2p_part to final unique target name
-                val currentDoc = doc ?: throw IllegalStateException("Destination document missing")
-                val finalSafeName = uniqueName(cr, tree, safeName)
-                var saveSuccess = false
-                try {
-                    val renamed = DocumentsContract.renameDocument(cr, currentDoc, finalSafeName)
-                    if (renamed != null) {
-                        doc = renamed
-                        saveSuccess = true
-                    }
-                } catch (_: Exception) { }
-
-                if (!saveSuccess) {
-                    var finalDoc: Uri? = null
-                    try {
-                        finalDoc = DocumentsContract.createDocument(cr, parent, mime, finalSafeName)
-                            ?: throw IllegalStateException("अंतिम फ़ाइल नहीं बन सकी")
-                        val copied = cr.openInputStream(currentDoc)?.use { inS ->
-                            cr.openOutputStream(finalDoc, "w")?.use { outS ->
-                                inS.copyTo(outS)
-                                true
-                            } ?: false
-                        } ?: false
-                        if (!copied) throw IllegalStateException("अंतिम फ़ाइल खुल नहीं सकी")
-                        val copiedSize = querySize(cr, finalDoc)
-                        if (expectedSize >= 0L && copiedSize >= 0L && copiedSize != expectedSize) {
-                            throw IllegalStateException("कॉपी साइज़ मेल नहीं खाती ($copiedSize != $expectedSize)")
-                        }
-                        if (expectedSize < 0L && copiedSize < 0L) {
-                            throw IllegalStateException("कॉपी की साइज़ जाँच नहीं हो सकी")
-                        }
-                        // Only discard the verified part after the final document
-                        // has been fully written and size-checked.
-                        try { DocumentsContract.deleteDocument(cr, currentDoc) } catch (_: Exception) { }
-                        doc = finalDoc
-                        saveSuccess = true
-                    } catch (e: Exception) {
-                        // Keep the .ultrap2p_part for resume; remove only the
-                        // incomplete final copy created in this attempt.
-                        if (finalDoc != null) {
-                            try { DocumentsContract.deleteDocument(cr, finalDoc) } catch (_: Exception) { }
-                        }
-                        throw IllegalStateException("फ़ाइल को अंतिम स्थान पर कॉपी करने में विफल: ${e.message ?: "unknown error"}", e)
-                    }
-                }
-
-                if (!saveSuccess) {
-                    throw IllegalStateException("फ़ाइल को अंतिम स्थान पर सुरक्षित नहीं किया जा सका (Rename और Copy दोनों विफल)")
-                }
-
-                // Explicit post-save verification: verify final destination document exists and its size matches
-                val finalDocUri = doc ?: throw IllegalStateException("Destination document missing")
-                val savedSize = querySize(cr, finalDocUri)
-                if (expectedSize >= 0L && savedSize >= 0L && savedSize != expectedSize) {
+                val savedSize = targetPart.length()
+                if (expectedSize >= 0L && savedSize != expectedSize) {
+                    discardPartial = true
                     throw IllegalStateException("फ़ाइल सुरक्षित करने में विफल: साइज़ मेल नहीं खाती ($savedSize != $expectedSize)")
                 }
+
+                // Publish verified temp file to MediaStore.Downloads (Download/UltraP2P/)
+                val resolver = context.contentResolver
+                val existingNames = queryCompletedDownloadNames(resolver)
+                val finalSafeName = uniqueDisplayName(safeName, existingNames)
+                val ext = finalSafeName.substringAfterLast('.', "").lowercase()
+                val mimeType = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream"
+                val values = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, finalSafeName)
+                    put(MediaStore.Downloads.MIME_TYPE, mimeType)
+                    put(MediaStore.Downloads.RELATIVE_PATH, RELATIVE_PATH)
+                    put(MediaStore.Downloads.IS_PENDING, 1)
+                }
+                val publishedUri = resolver.insert(DOWNLOADS_COLLECTION, values)
+                    ?: throw IllegalStateException("Download/UltraP2P में फ़ाइल नहीं बन सकी।")
+                try {
+                    val outStream = resolver.openOutputStream(publishedUri)
+                        ?: throw IllegalStateException("Download/UltraP2P फ़ाइल खुल नहीं सकी।")
+                    outStream.use { outS ->
+                        FileInputStream(targetPart).use { inS ->
+                            inS.copyTo(outS)
+                            outS.flush()
+                        }
+                    }
+                    val finishValues = ContentValues().apply {
+                        put(MediaStore.Downloads.IS_PENDING, 0)
+                    }
+                    val updated = resolver.update(publishedUri, finishValues, null, null)
+                    if (updated <= 0) {
+                        throw IllegalStateException("MediaStore फ़ाइल publish नहीं हुई।")
+                    }
+                    val verifyStream = resolver.openInputStream(publishedUri)
+                        ?: throw IllegalStateException("Published फ़ाइल जाँच के लिए नहीं खुली।")
+                    val publishedDigest = MessageDigest.getInstance("SHA-256")
+                    var publishedBytes = 0L
+                    verifyStream.use { verifyIn ->
+                        val verifyBuf = ByteArray(64 * 1024)
+                        while (true) {
+                            val n = verifyIn.read(verifyBuf)
+                            if (n <= 0) break
+                            publishedDigest.update(verifyBuf, 0, n)
+                            publishedBytes += n
+                        }
+                    }
+                    if (expectedSize >= 0L && publishedBytes != expectedSize) {
+                        throw IllegalStateException("Published फ़ाइल साइज़ मेल नहीं खाती ($publishedBytes != $expectedSize)")
+                    }
+                    expectedHash?.let { targetHash ->
+                        if (!MessageDigest.isEqual(targetHash, publishedDigest.digest())) {
+                            throw IllegalStateException("Published फ़ाइल का SHA-256 मेल नहीं खाया।")
+                        }
+                    }
+                } catch (e: Exception) {
+                    try { resolver.delete(publishedUri, null, null) } catch (_: Exception) { }
+                    throw IllegalStateException("फ़ाइल को Download/UltraP2P में सेव करने में विफल: ${e.message ?: "unknown error"}", e)
+                }
+                try { targetPart.delete() } catch (_: Exception) { }
 
                 writeFrame(out, FILE_RESULT, Protocol.encodeResult(success = true))
                 onProgress(TransferProgressData(
@@ -845,10 +922,8 @@ object TcpTransport {
                 throw e
             } catch (e: Exception) {
                 val errorMessage = e.message ?: e.javaClass.simpleName.ifBlank { "receive failed" }
-                val targetResolver = cr ?: resolver
-                val targetDoc = doc
-                if (discardPartial && targetResolver != null && targetDoc != null) {
-                    try { DocumentsContract.deleteDocument(targetResolver, targetDoc) } catch (_: Exception) {}
+                if (discardPartial) {
+                    try { partFile?.delete() } catch (_: Exception) {}
                 }
                 onProgress(TransferProgressData(
                     mode = "RECEIVE", status = "FAILED", fileName = safeName,
@@ -876,59 +951,16 @@ object TcpTransport {
                 throw e
             } finally {
                 if (!verified && discardPartial) {
-                    val targetResolver = cr ?: resolver
-                    val targetDoc = doc
                     // Delete only damaged data (SHA/size/frame errors). A network
                     // interruption or timeout keeps .ultrap2p_part for resume.
-                    if (targetResolver != null && targetDoc != null) {
-                        try { DocumentsContract.deleteDocument(targetResolver, targetDoc) } catch (_: Exception) {}
-                    }
+                    try { partFile?.delete() } catch (_: Exception) {}
                 }
             }
         }
 
-        private data class ExistingFileEntry(val uri: Uri, val size: Long)
-
-        private fun findExistingFile(cr: ContentResolver, tree: Uri, targetName: String): ExistingFileEntry? {
-            var c: Cursor? = null
-            return try {
-                val children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree))
-                c = cr.query(
-                    children,
-                    arrayOf(
-                        DocumentsContract.Document.COLUMN_DOCUMENT_ID,
-                        DocumentsContract.Document.COLUMN_DISPLAY_NAME,
-                        DocumentsContract.Document.COLUMN_SIZE
-                    ),
-                    null, null, null
-                )
-                while (c != null && c.moveToNext()) {
-                    val name = c.getString(1)
-                    if (name == targetName) {
-                        val docId = c.getString(0)
-                        val size = if (!c.isNull(2)) c.getLong(2) else -1L
-                        val docUri = DocumentsContract.buildDocumentUriUsingTree(tree, docId)
-                        return ExistingFileEntry(docUri, size)
-                    }
-                }
-                null
-            } catch (_: Exception) {
-                null
-            } finally {
-                c?.close()
-            }
-        }
-
-        private fun uniqueName(cr: ContentResolver, tree: Uri, name: String): String {
-            val names = HashSet<String>()
-            var c: Cursor? = null
-            try {
-                val children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree))
-                c = cr.query(children, arrayOf(DocumentsContract.Document.COLUMN_DISPLAY_NAME), null, null, null)
-                while (c != null && c.moveToNext()) names.add(c.getString(0))
-            } catch (_: Exception) {
-            } finally { c?.close() }
-            return uniqueDisplayName(name, names)
+        private fun findExistingPartFile(dir: File, targetName: String): File? {
+            val candidate = File(dir, targetName)
+            return if (candidate.isFile) candidate else null
         }
 
         /** Abort only the currently connected sender while keeping the listening server alive. */
@@ -937,11 +969,24 @@ object TcpTransport {
         }
 
         fun stop() {
-            stopped = true
-            sessionToken = ""
-            hasAuthenticatedSender = false
-            try { activeClient?.close() } catch (_: Exception) { }
-            try { serverSocket?.close() } catch (_: Exception) { }
+            val clientToClose: Socket?
+            val serverToClose: ServerSocket?
+            synchronized(lifecycleLock) {
+                stopped = true
+                sessionToken = ""
+                hasAuthenticatedSender = false
+                clientToClose = activeClient
+                serverToClose = serverSocket
+            }
+            try { clientToClose?.close() } catch (_: Exception) { }
+            try { serverToClose?.close() } catch (_: Exception) { }
+        }
+
+        private companion object {
+            val DOWNLOADS_COLLECTION: Uri
+                get() = MediaStore.Downloads.EXTERNAL_CONTENT_URI
+            const val RELATIVE_PATH = "Download/UltraP2P/"
+            const val RELATIVE_PATH_NO_SLASH = "Download/UltraP2P"
         }
     }
 }

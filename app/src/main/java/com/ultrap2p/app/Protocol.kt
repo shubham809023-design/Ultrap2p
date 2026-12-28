@@ -80,20 +80,24 @@ internal object Protocol {
         val name: String,
         val size: Long,
         val fileIndex: Int = 1,
-        val fileCount: Int = 1
+        val fileCount: Int = 1,
+        val contentTag: String = ""
     )
 
     fun encodeFileMeta(
         name: String,
         size: Long,
         fileIndex: Int = 1,
-        fileCount: Int = 1
+        fileCount: Int = 1,
+        contentTag: String = ""
     ): ByteArray {
         val nameBytes = name.toByteArray(Charsets.UTF_8)
         require(nameBytes.size in 1..MAX_NAME_BYTES) { "फ़ाइल का नाम बहुत लंबा है।" }
         require(fileIndex >= 1) { "fileIndex >= 1 होना चाहिए" }
         require(fileCount >= 1) { "fileCount >= 1 होना चाहिए" }
         require(fileIndex <= fileCount) { "fileIndex fileCount से बड़ा नहीं हो सकता" }
+        val tagBytes = contentTag.toByteArray(Charsets.US_ASCII)
+        require(tagBytes.size <= 64) { "Content tag बहुत लंबा है।" }
         return ByteArrayOutputStream().use { bytes ->
             DataOutputStream(bytes).use { data ->
                 data.writeInt(nameBytes.size)
@@ -101,6 +105,10 @@ internal object Protocol {
                 data.writeLong(size)
                 data.writeInt(fileIndex)
                 data.writeInt(fileCount)
+                if (tagBytes.isNotEmpty()) {
+                    data.writeInt(tagBytes.size)
+                    data.write(tagBytes)
+                }
             }
             bytes.toByteArray()
         }
@@ -118,14 +126,23 @@ internal object Protocol {
         if (size < -1L) throw IllegalStateException("Invalid file size")
         var fileIndex = 1
         var fileCount = 1
+        var contentTag = ""
         if (data.available() >= 8) {
             fileIndex = data.readInt()
             fileCount = data.readInt()
             if (fileIndex < 1 || fileCount < 1 || fileIndex > fileCount) {
                 throw IllegalStateException("Invalid file index/count")
             }
+            if (data.available() >= 4) {
+                val tagLength = data.readInt()
+                if (tagLength !in 1..64 || tagLength > data.available()) {
+                    throw IllegalStateException("Invalid file content tag")
+                }
+                val tagBytes = ByteArray(tagLength).also { data.readFully(it) }
+                contentTag = String(tagBytes, Charsets.US_ASCII)
+            }
         }
-        return FileMeta(nameBytes.toString(Charsets.UTF_8), size, fileIndex, fileCount)
+        return FileMeta(nameBytes.toString(Charsets.UTF_8), size, fileIndex, fileCount, contentTag)
     }
 
     /** Result payload: first byte 0 = success, 1 = failure (remaining bytes = UTF-8 message). */

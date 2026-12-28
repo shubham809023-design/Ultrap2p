@@ -1,5 +1,6 @@
 package com.ultrap2p.app
 
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
 import android.net.Uri
 import android.os.Build
@@ -88,9 +89,22 @@ internal fun UltraP2PHome() {
     var senderLocalAddress by remember { mutableStateOf<java.net.InetAddress?>(null) }
     var pickerSignalJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
     var pickerEpoch by remember { mutableStateOf(0L) }
+    var activePickerLaunchEpoch by remember { mutableStateOf<Long?>(null) }
     var sendFlow by remember { mutableStateOf(SendFlowState()) }
+    var lastSentFiles by remember { mutableStateOf<List<Uri>>(emptyList()) }
     var menuExpanded by remember { mutableStateOf(false) }
     var resettingWifi by remember { mutableStateOf(false) }
+
+    fun clearSenderConnectionState() {
+        pickerEpoch += 1
+        activePickerLaunchEpoch = null
+        receiverHost = ""
+        receiverPort = ""
+        sessionToken = ""
+        senderLocalAddress = null
+        sendFlow = SendFlowState()
+        lastSentFiles = emptyList()
+    }
 
     /*
      * Step 3 — Wi-Fi readiness gate.
@@ -242,32 +256,74 @@ internal fun UltraP2PHome() {
             navigation = navigation.close()
         }
 
+        val transferJobToStop = senderTransferJob
+        val hadActiveTransfer = transferJobToStop?.isActive == true || activeTransfer != null ||
+            sendFlow.stage == SendFlowStage.SENDING
+
         resettingWifi = true
         connectionMessage = "Resetting Wi-Fi Direct…"
         connectionScope.launch {
-            val result: WifiDirectResetResult = try {
-                WifiDirectSessionController.resetActiveSession()
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                WifiDirectResetResult(
-                    success = false,
-                    discoveryWasRunning = false,
-                    groupWasPresent = false,
-                    message = "Wi-Fi Direct reset पूरा नहीं हो सका: ${e.message ?: e.javaClass.simpleName}"
-                )
+            try {
+                try {
+                    transferJobToStop?.cancelAndJoin()
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                } finally {
+                    if (senderTransferJob === transferJobToStop) {
+                        senderTransferJob = null
+                    }
+                }
+                if (hadActiveTransfer) {
+                    activeTransfer = null
+                }
+                val result: WifiDirectResetResult = try {
+                    WifiDirectSessionController.resetActiveSession(appContext)
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    WifiDirectResetResult(
+                        success = false,
+                        discoveryWasRunning = false,
+                        groupWasPresent = false,
+                        message = "Wi-Fi Direct reset पूरा नहीं हो सका: ${e.message ?: e.javaClass.simpleName}"
+                    )
+                }
+                if (result.success) {
+                    clearSenderConnectionState()
+                } else if (hadActiveTransfer && sendFlow.stage == SendFlowStage.SENDING) {
+                    val localAlive = senderLocalAddress?.let { local ->
+                        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                            WifiDirectAddress.isLocalAddressPresent(local)
+                        }
+                    } == true
+                    sendFlow = if (localAlive && receiverHost.isNotBlank() &&
+                        receiverPort.isNotBlank() && sessionToken.isNotBlank()
+                    ) {
+                        SendFlowState(SendFlowStage.CONNECTED, "ट्रांसफर रद्द किया गया")
+                    } else {
+                        SendFlowState()
+                    }
+                }
+                connectionMessage = if (result.success) {
+                    "Wi-Fi Direct reset complete\n\n" +
+                        (if (result.groupWasPresent) "• पुराना Wi-Fi Direct group हटा दिया गया\n" else "• कोई active Wi-Fi Direct group नहीं था\n") +
+                        "• Discovery बंद कर दी गई\n" +
+                        "• Pending connection रद्द कर दिया गया\n\n" +
+                        "अब Nearby Devices से नया कनेक्शन शुरू करें।"
+                } else {
+                    result.message
+                }
+                dialog = "Connection Result"
+            } finally {
+                if (hadActiveTransfer && sendFlow.stage == SendFlowStage.SENDING) {
+                    sendFlow = SendFlowState()
+                }
+                if (connectionMessage == "Resetting Wi-Fi Direct…") {
+                    connectionMessage = ""
+                }
+                resettingWifi = false
             }
-            connectionMessage = if (result.success) {
-                "Wi-Fi Direct reset complete\n\n" +
-                    (if (result.groupWasPresent) "• पुराना Wi-Fi Direct group हटा दिया गया\n" else "• कोई active Wi-Fi Direct group नहीं था\n") +
-                    "• Discovery बंद कर दी गई\n" +
-                    "• Pending connection रद्द कर दिया गया\n\n" +
-                    "अब Nearby Devices से नया कनेक्शन शुरू करें।"
-            } else {
-                result.message
-            }
-            resettingWifi = false
-            dialog = "Connection Result"
         }
     }
 
@@ -333,31 +389,56 @@ internal fun UltraP2PHome() {
         val token = sessionToken
         val local = senderLocalAddress
         val pendingPickerSignal = pickerSignalJob
-        pickerEpoch += 1
-        connectionScope.launch {
+        clearSenderConnectionState()
+        AppScopes.cleanup.launch {
             try { pendingPickerSignal?.join() } catch (_: Exception) { }
             if (host.isNotBlank() && port != null && token.isNotBlank() && local != null) {
                 try { TcpTransport.setFilePickerActive(host, port, token, local, active = false) } catch (_: Exception) { }
             }
             try { cleanupSenderP2p() } catch (_: Exception) { }
-            receiverHost = ""
-            receiverPort = ""
-            sessionToken = ""
-            senderLocalAddress = null
-            sendFlow = SendFlowState()
+        }
+    }
+
+    LaunchedEffect(sendFlow.stage, senderLocalAddress, activeTransfer) {
+        if ((sendFlow.stage == SendFlowStage.CONNECTED || sendFlow.stage == SendFlowStage.DONE) &&
+            activeTransfer == null && senderLocalAddress != null
+        ) {
+            val local = senderLocalAddress ?: return@LaunchedEffect
+            while (true) {
+                kotlinx.coroutines.delay(2_000L)
+                val present = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    WifiDirectAddress.isLocalAddressPresent(local)
+                }
+                if (!present) {
+                    clearSenderConnectionState()
+                    AppScopes.cleanup.launch {
+                        try { cleanupSenderP2p() } catch (_: Exception) { }
+                    }
+                    connectionMessage = "Receiver डिस्कनेक्ट हो गया; नया कनेक्शन शुरू करें।"
+                    dialog = "Connection Result"
+                    break
+                }
+            }
         }
     }
 
     BackHandler(
         enabled = isTransferring || confirmExitDialog || dialog != null || navigation.isOpen ||
-            (sendFlow.stage == SendFlowStage.CONNECTED)
+            (sendFlow.stage == SendFlowStage.CONNECTED || sendFlow.stage == SendFlowStage.DONE) ||
+            (activeTransfer?.status == TransferUiStatus.FAILED || activeTransfer?.status == TransferUiStatus.COMPLETED || activeTransfer?.status == TransferUiStatus.CANCELLED)
     ) {
         when {
             confirmExitDialog -> confirmExitDialog = false
             isTransferring -> confirmExitDialog = true
+            activeTransfer?.status == TransferUiStatus.FAILED -> {
+                clearSenderConnectionState()
+                AppScopes.cleanup.launch { try { cleanupSenderP2p() } catch (_: Exception) { } }
+                activeTransfer = null
+            }
+            activeTransfer?.status == TransferUiStatus.COMPLETED || activeTransfer?.status == TransferUiStatus.CANCELLED -> activeTransfer = null
             dialog != null -> dialog = null
             navigation.isOpen -> navigation = navigation.close()
-            sendFlow.stage == SendFlowStage.CONNECTED -> disconnectSenderSession()
+            sendFlow.stage == SendFlowStage.CONNECTED || sendFlow.stage == SendFlowStage.DONE -> disconnectSenderSession()
         }
     }
 
@@ -367,12 +448,20 @@ internal fun UltraP2PHome() {
         val token = sessionToken
         val localBind = senderLocalAddress
         if (filesToSend.isEmpty()) return
+        lastSentFiles = filesToSend
         if (targetIp.isBlank() || targetPort == null || targetPort !in 1..65535 || token.isBlank() || localBind == null) {
+            activeTransfer = null
+            clearSenderConnectionState()
             connectionMessage = "पहले Nearby Devices से Receiver से कनेक्ट करें।"
             dialog = "Connection Result"
             return
         }
         if (!WifiDirectAddress.isLocalAddressPresent(localBind)) {
+            activeTransfer = null
+            clearSenderConnectionState()
+            AppScopes.cleanup.launch {
+                try { cleanupSenderP2p() } catch (_: Exception) { }
+            }
             connectionMessage = "Wi-Fi Direct इंटरफ़ेस बदल गया; दोबारा कनेक्ट करें।"
             dialog = "Connection Result"
             return
@@ -392,6 +481,7 @@ internal fun UltraP2PHome() {
             lastProgressAt = System.currentTimeMillis()
             currentSpeed = 0L
             lastProgressFileIndex = 0
+            var sendFailed = false
             connectionMessage = try {
                 val sendResult = TcpTransport.sendFilesSequentially(
                     resolver = appContext.contentResolver,
@@ -454,6 +544,7 @@ internal fun UltraP2PHome() {
                 )
                 throw e
             } catch (e: Exception) {
+                sendFailed = true
                 sendFlow = SendFlowState(SendFlowStage.FAILED, "फ़ाइल भेजना विफल: ${e.message ?: e.javaClass.simpleName}", e.message)
                 activeTransfer = activeTransfer?.copy(
                     status = TransferUiStatus.FAILED,
@@ -461,15 +552,17 @@ internal fun UltraP2PHome() {
                 )
                 "फ़ाइल भेजना विफल: ${e.message ?: e.javaClass.simpleName}"
             }
-            if (activeTransfer?.status != TransferUiStatus.FAILED &&
-                activeTransfer?.status != TransferUiStatus.CANCELLED) {
-                sendFlow = SendFlowState(SendFlowStage.DONE, "फ़ाइल ट्रांसफर पूरा हुआ")
-                activeTransfer = activeTransfer?.copy(
-                    status = TransferUiStatus.COMPLETED,
-                    detail = "भेजना पूरा हुआ"
-                )
+            if (!sendFailed) {
+                if (activeTransfer?.status != TransferUiStatus.FAILED &&
+                    activeTransfer?.status != TransferUiStatus.CANCELLED) {
+                    sendFlow = SendFlowState(SendFlowStage.DONE, "फ़ाइल ट्रांसफर पूरा हुआ")
+                    activeTransfer = activeTransfer?.copy(
+                        status = TransferUiStatus.COMPLETED,
+                        detail = "भेजना पूरा हुआ"
+                    )
+                }
+                dialog = null
             }
-            dialog = null
         }
     }
 
@@ -483,11 +576,13 @@ internal fun UltraP2PHome() {
     val filePickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenMultipleDocuments()
     ) { uris ->
-        val epoch = pickerEpoch
+        val launchedEpoch = activePickerLaunchEpoch
+        activePickerLaunchEpoch = null
         val prevJob = pickerSignalJob
         pickerSignalJob = connectionScope.launch {
+            if (launchedEpoch == null || launchedEpoch != pickerEpoch) return@launch
             try { prevJob?.join() } catch (_: Exception) { }
-            if (epoch != pickerEpoch) return@launch
+            if (launchedEpoch != pickerEpoch) return@launch
             val host = receiverHost.trim()
             val port = receiverPort.toIntOrNull()
             val token = sessionToken
@@ -495,7 +590,7 @@ internal fun UltraP2PHome() {
             if (host.isNotBlank() && port != null && token.isNotBlank() && local != null) {
                 try { TcpTransport.setFilePickerActive(host, port, token, local, active = false) } catch (_: Exception) { }
             }
-            if (epoch != pickerEpoch) return@launch
+            if (launchedEpoch != pickerEpoch) return@launch
             if (uris.isNotEmpty()) {
                 startSending(uris)
             }
@@ -533,9 +628,11 @@ internal fun UltraP2PHome() {
             ConnectionDiagnostics.logStage(13, "File Picker launcher invoked")
             try {
                 kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                    activePickerLaunchEpoch = epoch
                     filePickerLauncher.launch(arrayOf("*/*"))
                 }
             } catch (e: Exception) {
+                activePickerLaunchEpoch = null
                 try { TcpTransport.setFilePickerActive(host, port, token, local, active = false) } catch (_: Exception) { }
                 if (epoch == pickerEpoch) {
                     connectionMessage = "File picker नहीं खुला: ${e.message ?: "unknown error"}"
@@ -757,7 +854,8 @@ internal fun UltraP2PHome() {
             Spacer(Modifier.height(28.dp))
 
             // ── Connected state card ────────────────────────────────────────
-            if (sendFlow.stage == SendFlowStage.CONNECTED && activeTransfer == null) {
+            if ((sendFlow.stage == SendFlowStage.CONNECTED || sendFlow.stage == SendFlowStage.DONE) &&
+                activeTransfer == null) {
                 ConnectedPanel(
                     onPickFiles = { openFilePicker() },
                     onDisconnect = { disconnectSenderSession() }
@@ -830,7 +928,7 @@ internal fun UltraP2PHome() {
         val message = when (title) {
             "Connection Result" -> connectionMessage
             "About UltraP2P" ->
-                "UltraP2P 2.0 (v2.0.3)\n\n• Wi-Fi Direct P2P (बिना इंटरनेट)\n• Resumable File Transfers\n• End-to-End SHA-256 Verification\n• Modern Jetpack Compose UI"
+                "UltraP2P 2.0 (v2.0.4)\n\n• Wi-Fi Direct P2P (बिना इंटरनेट)\n• Resumable File Transfers\n• End-to-End SHA-256 Verification\n• Modern Jetpack Compose UI"
             else ->
                 "UltraP2P 2.0\nFast and easy device-to-device file sharing."
         }
@@ -869,6 +967,7 @@ internal fun UltraP2PHome() {
                         status = TransferUiStatus.CANCELLED,
                         detail = "उपयोगकर्ता द्वारा रद्द किया गया"
                     )
+                    clearSenderConnectionState()
                     AppScopes.cleanup.launch {
                         try { cleanupSenderP2p() } catch (_: Exception) { }
                     }
@@ -900,15 +999,28 @@ internal fun UltraP2PHome() {
                         status = TransferUiStatus.CANCELLED,
                         detail = "ट्रांसफर रद्द किया गया"
                     )
+                    clearSenderConnectionState()
+                    AppScopes.cleanup.launch {
+                        try { cleanupSenderP2p() } catch (_: Exception) { }
+                    }
                 }
             },
             onClose = {
+                if (transferState.status == TransferUiStatus.FAILED) {
+                    clearSenderConnectionState()
+                    AppScopes.cleanup.launch {
+                        try { cleanupSenderP2p() } catch (_: Exception) { }
+                    }
+                }
                 if (transferState.status == TransferUiStatus.COMPLETED ||
                     transferState.status == TransferUiStatus.FAILED ||
                     transferState.status == TransferUiStatus.CANCELLED) {
                     activeTransfer = null
                 }
-            }
+            },
+            onRetry = if (lastSentFiles.isNotEmpty()) {
+                { startSending(lastSentFiles) }
+            } else null
         )
     }
 }

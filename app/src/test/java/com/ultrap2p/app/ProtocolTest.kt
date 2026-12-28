@@ -162,4 +162,18 @@ class ProtocolTest {
         val negativePayload = ByteBuffer.allocate(8).putLong(-5L).array()
         assertThrows(IllegalStateException::class.java) { Protocol.decodeReady(negativePayload) }
     }
+
+    @Test fun fileMetaRoundTripsOptionalContentTagAndBackwardsCompat() {
+        val tagged = Protocol.encodeFileMeta("video.mp4", 4096L, 1, 2, "0123456789abcdef")
+        val decodedTagged = Protocol.decodeFileMeta(tagged)
+        assertEquals("video.mp4", decodedTagged.name)
+        assertEquals(4096L, decodedTagged.size)
+        assertEquals(1, decodedTagged.fileIndex)
+        assertEquals(2, decodedTagged.fileCount)
+        assertEquals("0123456789abcdef", decodedTagged.contentTag)
+
+        val legacy = Protocol.encodeFileMeta("video.mp4", 4096L, 1, 2)
+        val decodedLegacy = Protocol.decodeFileMeta(legacy)
+        assertEquals("", decodedLegacy.contentTag)
+    }
 }

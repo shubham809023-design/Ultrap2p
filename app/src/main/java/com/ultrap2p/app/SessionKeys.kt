@@ -6,9 +6,9 @@ import java.security.SecureRandom
  * Session secrets shared by both devices.
  *
  * The group key protects the Wi-Fi Direct link; the session token travels
- * inside the HELLO frame. In QR-free mode the receiver keeps a blank server
- * token, in which case the token check is skipped and this value is simply a
- * random sender-side nonce that keeps the wire format unchanged.
+ * inside the HELLO frame. In QR-free mode the receiver rejects blank tokens,
+ * binds the first sender's token, and allows a fresh token rotation only when
+ * the receiver is idle (no active transfer or open sender file picker).
  */
 internal fun newSessionToken(): String {
     val random = SecureRandom()

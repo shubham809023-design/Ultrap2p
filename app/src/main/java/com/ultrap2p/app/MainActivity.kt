@@ -17,7 +17,7 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         WindowInsetsControllerCompat(window, window.decorView).apply {
             isAppearanceLightStatusBars = true
-            isAppearanceLightNavigationBars = false
+            isAppearanceLightNavigationBars = true
         }
 
         setContent {
